@@ -15,6 +15,7 @@ import 'package:simple_live_app/app/log.dart';
 import 'package:simple_live_app/app/sites.dart';
 import 'package:simple_live_app/app/utils.dart';
 import 'package:simple_live_app/services/db_service.dart';
+import 'package:simple_live_core/simple_live_core.dart';
 
 class FollowService extends GetxService {
   StreamSubscription<dynamic>? subscription;
@@ -38,11 +39,15 @@ class FollowService extends GetxService {
   /// 当前tag的用户列表
   RxList<FollowUser> curTagFollowList = RxList<FollowUser>();
 
-  /// 已经更新状态的数量
-  var updatedCount = 0;
-
   /// 是否正在更新
   var updating = false.obs;
+
+  /// 正在进行的这轮状态刷新（重复触发时复用同一个 future，不再并发开新的一轮）
+  Future<void>? _statusUpdate;
+
+  /// 本轮已排进队列的用户（按实例去重）/ 等待查询的队列
+  final Set<FollowUser> _scheduledStatusUsers = Set<FollowUser>.identity();
+  final List<FollowUser> _pendingStatusUsers = <FollowUser>[];
 
   Timer? updateTimer;
 
@@ -115,9 +120,7 @@ class FollowService extends GetxService {
       DBService.instance.updateFollowTag(tag);
     }
     
-    curTagFollowList.sort(
-      (a, b) => b.liveStatus.value.compareTo(a.liveStatus.value),
-    );
+    curTagFollowList.assignAll(_sortedFollowUsers(curTagFollowList));
   }
 
   
@@ -150,7 +153,16 @@ class FollowService extends GetxService {
       followList.assignAll(list);
       return;
     }
-    followList.assignAll(list);
+    // Hive 的对象是缓存实例，内容没变时不要 assignAll 触发整页重建
+    final currentUsers = followList.toSet();
+    if (list.length != currentUsers.length ||
+        !list.every(currentUsers.contains)) {
+      followList.assignAll(list);
+      // 同步/导入里删掉的关注，要能从当前标签里立刻消失
+      final loadedUsers = list.toSet();
+      curTagFollowList.removeWhere((user) => !loadedUsers.contains(user));
+      filterData();
+    }
     if (updateStatus) {
       startUpdateStatus();
     }
@@ -194,47 +206,79 @@ class FollowService extends GetxService {
     return result;
   }
 
-  void startUpdateStatus() async {
-    updatedCount = 0;
+  /// 启动（或复用）关注状态刷新。
+  /// 旧实现用 updatedCount >= followList.length 判定结束：刷新途中列表长度一变
+  /// （同步、取消关注、定时器再次触发）就永远追不平，updating 一直为 true，
+  /// 界面转圈不停、也不会有结果；这里改成「队列跑完就收工」。
+  Future<void> startUpdateStatus() {
+    _pendingStatusUsers.addAll(followList.where(_scheduledStatusUsers.add));
+    final activeUpdate = _statusUpdate;
+    if (activeUpdate != null) return activeUpdate;
+    if (_pendingStatusUsers.isEmpty) return Future<void>.value();
+
+    final update = Future<void>.microtask(_runStatusUpdate);
+    _statusUpdate = update;
     updating.value = true;
+    return update;
+  }
 
-    var concurrency = getOptimalConcurrency();
+  Future<void> _runStatusUpdate() async {
+    try {
+      while (_pendingStatusUsers.isNotEmpty) {
+        final snapshot = interleaveByPlatform(_pendingStatusUsers);
+        _pendingStatusUsers.clear();
+        await _refreshStatuses(snapshot);
+        if (_pendingStatusUsers.isEmpty) filterData();
+      }
+    } finally {
+      _pendingStatusUsers.clear();
+      _scheduledStatusUsers.clear();
+      _statusUpdate = null;
+      filterData();
+      updating.value = false;
+    }
+  }
 
-    Log.logPrint("开始更新关注状态，并发数: $concurrency，总数: ${followList.length}");
+  Future<void> _refreshStatuses(List<FollowUser> snapshot) async {
+    final concurrency = getOptimalConcurrency().clamp(1, snapshot.length);
+    Log.logPrint("开始更新关注状态，并发数: $concurrency，总数: ${snapshot.length}");
 
-    
-    var interleavedList = interleaveByPlatform(followList);
+    final taskQueue = Queue<FollowUser>.from(snapshot);
+    final followBox = DBService.instance.followBox;
 
-    
-    var taskQueue = Queue<FollowUser>.from(interleavedList);
-
-    
-    Future<void> worker(int workerId) async {
+    Future<void> worker() async {
       while (taskQueue.isNotEmpty) {
-        var item = taskQueue.removeFirst();
-        await updateLiveStatus(item);
+        final item = taskQueue.removeFirst();
+        // 查询途中被取消关注的，不再回写状态
+        if (identical(followBox.get(item.id), item)) {
+          await updateLiveStatus(item);
+        } else {
+          _scheduledStatusUsers.remove(item);
+        }
       }
     }
 
-    
-    var workers = <Future>[];
-    for (var i = 0; i < concurrency; i++) {
-      workers.add(worker(i));
-    }
-
-    await Future.wait(workers);
+    await Future.wait(
+      [for (var i = 0; i < concurrency; i++) worker()],
+    );
 
     Log.logPrint("关注状态更新完成");
   }
 
-  Future updateLiveStatus(FollowUser item) async {
+  Future<void> updateLiveStatus(FollowUser item) async {
     try {
       var site = Sites.allSites[item.siteId]!;
-      
+      // 抖音的 getLiveStatus 内部就是 getRoomDetail，旧写法「先查状态、直播中再查详情」
+      // 对同一个房间要请求两次，慢且更容易被风控；详情里已有状态和开播时间，一次拿全。
+      if (site.liveSite is DouyinSite) {
+        var detail = await site.liveSite.getRoomDetail(roomId: item.roomId);
+        item.liveStatus.value = detail.status ? 2 : 1;
+        item.liveStartTime = detail.status ? detail.showTime : null;
+        return;
+      }
       var isLiving = await site.liveSite.getLiveStatus(roomId: item.roomId);
       item.liveStatus.value = isLiving ? 2 : 1;
-      if (item.liveStatus.value == 2) {
-        
+      if (isLiving) {
         var detail = await site.liveSite.getRoomDetail(roomId: item.roomId);
         item.liveStartTime = detail.showTime;
       } else {
@@ -244,20 +288,27 @@ class FollowService extends GetxService {
       Log.logPrint(e);
       item.liveStatus.value = 0;
       item.liveStartTime = null;
-    } finally {
-      updatedCount++;
-      if (updatedCount >= followList.length) {
-        filterData();
-        updating.value = false;
-      }
     }
   }
 
-  void filterData() {
-    followList.sort((a, b) {
-      if (a.isPinned != b.isPinned) return a.isPinned ? -1 : 1;
-      return b.liveStatus.value.compareTo(a.liveStatus.value);
+  /// 置顶优先 -> 直播中优先 -> 其余保持原有顺序。
+  /// List.sort 本身不稳定，同状态的用户每次刷新都会自己乱跳，这里用原始下标兜底。
+  List<FollowUser> _sortedFollowUsers(Iterable<FollowUser> users) {
+    final indexed = users.toList().asMap().entries.toList();
+    indexed.sort((a, b) {
+      if (a.value.isPinned != b.value.isPinned) {
+        return a.value.isPinned ? -1 : 1;
+      }
+      final status =
+          b.value.liveStatus.value.compareTo(a.value.liveStatus.value);
+      if (status != 0) return status;
+      return a.key.compareTo(b.key);
     });
+    return indexed.map((entry) => entry.value).toList();
+  }
+
+  void filterData() {
+    followList.assignAll(_sortedFollowUsers(followList));
     liveList.assignAll(followList.where((x) => x.liveStatus.value == 2));
     notLiveList.assignAll(followList.where((x) => x.liveStatus.value == 1));
     _updatedListController.add(0);
