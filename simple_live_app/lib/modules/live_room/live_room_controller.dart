@@ -106,6 +106,11 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
 
   /// 直播间加载失败
   var loadError = false.obs;
+
+  /// 直播间加载代号：每次 loadData 自增。
+  /// 切台后旧房间的请求可能晚到，代号对不上就整包丢弃，
+  /// 否则旧房间的详情、清晰度、线路、弹幕会盖到新房间上（状态串台/双路弹幕）。
+  int _roomToken = 0;
   Error? error;
 
   
@@ -290,20 +295,28 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
 
   /// 加载直播间信息
   void loadData() async {
+    final token = ++_roomToken;
+    // 整个流程都用开工这一刻的站点/房间号，避免中途切台后混用
+    final loadSite = site;
+    final loadRoomId = roomId;
     try {
       SmartDialog.showLoading(msg: "");
       loadError.value = false;
       error = null;
       update();
       addSysMsg("正在读取直播间信息");
-      detail.value = await site.liveSite.getRoomDetail(roomId: roomId);
+      final loaded = await loadSite.liveSite.getRoomDetail(roomId: loadRoomId);
+      if (token != _roomToken || isClosed) {
+        return;
+      }
+      detail.value = loaded;
 
-      if (site.id == Constant.kDouyin) {
+      if (loadSite.id == Constant.kDouyin) {
         
         
         
-        if (detail.value!.roomId != roomId) {
-          var oldId = roomId;
+        if (detail.value!.roomId != loadRoomId) {
+          var oldId = loadRoomId;
           rxRoomId.value = detail.value!.roomId;
           if (followed.value) {
             
@@ -345,22 +358,31 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
       startLiveDurationTimer(); 
     } catch (e) {
       Log.logPrint(e);
-      
-      loadError.value = true;
-      error = e as Error;
+      if (token == _roomToken) {
+        loadError.value = true;
+        error = e as Error;
+      }
     } finally {
-      SmartDialog.dismiss(status: SmartStatus.loading);
+      // 只有最新那一次加载才收遮罩：旧请求晚到时不能把新一轮的加载状态关掉
+      if (token == _roomToken) {
+        SmartDialog.dismiss(status: SmartStatus.loading);
+      }
     }
   }
 
   /// 初始化播放器
   void getPlayQualites() async {
+    final token = _roomToken;
+    final loadSite = site;
     qualites.clear();
     currentQuality = -1;
 
     try {
       var playQualites =
-          await site.liveSite.getPlayQualites(detail: detail.value!);
+          await loadSite.liveSite.getPlayQualites(detail: detail.value!);
+      if (token != _roomToken || isClosed) {
+        return;
+      }
 
       if (playQualites.isEmpty) {
         SmartDialog.showToast("无法读取播放清晰度");
@@ -424,17 +446,23 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
   }
 
   void getPlayUrl() async {
+    final token = _roomToken;
+    final loadSite = site;
     playUrls.clear();
     currentQualityInfo.value = qualites[currentQuality].quality;
     currentLineInfo.value = "";
     currentLineIndex = -1;
     var playUrl;
     try {
-      playUrl = await site.liveSite
+      playUrl = await loadSite.liveSite
           .getPlayUrls(detail: detail.value!, quality: qualites[currentQuality]);
     } catch (e) {
       print("拉取播放地址异常: $e");
       SmartDialog.showToast("获取播放地址失败，请尝试切换线路");
+      return;
+    }
+    // 线路是从旧房间拉的：丢掉，别把上一集的地址塞进新房间
+    if (token != _roomToken || isClosed) {
       return;
     }
     if (playUrl.urls.isEmpty) {
@@ -1535,6 +1563,8 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
 
     rxSite.value = site;
     rxRoomId.value = roomId;
+    // 立刻作废旧房间还没回来的请求，别等 loadData 才作废
+    _roomToken++;
 
     
     liveDanmaku.stop();

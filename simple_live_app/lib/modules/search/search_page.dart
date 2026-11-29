@@ -4,6 +4,7 @@ import 'package:simple_live_app/app/app_style.dart';
 import 'package:simple_live_app/app/sites.dart';
 import 'package:simple_live_app/modules/search/search_controller.dart';
 import 'package:simple_live_app/modules/search/search_list_view.dart';
+import 'package:simple_live_app/widgets/keep_typing.dart';
 
 class SearchPage extends GetView<AppSearchController> {
   const SearchPage({Key? key}) : super(key: key);
@@ -16,6 +17,10 @@ class SearchPage extends GetView<AppSearchController> {
         title: TextField(
           controller: controller.searchController,
           autofocus: true,
+          // 按回车（手机上的搜索键）光标留在输入框里，可以接着改词；
+          // 点输入框以外的区域才收起键盘
+          onEditingComplete: keepTyping(controller.searchController),
+          onTapOutside: (_) => FocusManager.instance.primaryFocus?.unfocus(),
           decoration: InputDecoration(
             hintText: "搜点什么吧",
             border: OutlineInputBorder(
