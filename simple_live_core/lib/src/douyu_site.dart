@@ -31,8 +31,15 @@ class DouyuSite implements LiveSite {
   /// 上一次取流是否被服务端静默降档（请求原画却只给低档 / 地址短时过期）
   bool lastQualityDowgraded = false;
 
-  /// 降档后服务端实际授予的档位名（如「蓝光4M」），未知时为空
+  /// 降档后服务端实际授予的档位名（如「高清」），未知时为空
   String lastDowngradeLabel = "";
+
+  /// 上一次取流服务端**实际授予**的档位（getH5Play 响应的 rate 字段）。
+  /// 这是唯一可信的降档证据：文件名后缀/地址 expire 都会被误判。
+  int? lastServedRate;
+
+  /// rate → 档位名，来自同一次响应的 multirates
+  final Map<int, String> _rateNames = {};
 
   /// 票据是否实际未生效：取流被拒回退，或被静默降档
   bool get authNotEffective => lastAuthRejected || lastQualityDowgraded;
@@ -270,6 +277,8 @@ class DouyuSite implements LiveSite {
     lastAuthRejected = false;
     lastQualityDowgraded = false;
     lastDowngradeLabel = "";
+    lastServedRate = null;
+    _rateNames.clear();
     var data = quality.data as DouyuPlayData;
     var urls = await _fetchUrls(detail.roomId, data, fallback: detail.data);
 
@@ -313,7 +322,7 @@ class DouyuSite implements LiveSite {
         urls.add(url);
       }
       if (urls.length == 1) {
-        _checkDowgraded(url, data.rate);
+        _checkDowgraded(url, data.rate, lastServedRate);
       }
     }
     return urls;
@@ -321,25 +330,29 @@ class DouyuSite implements LiveSite {
 
   /// 判断服务端是否把我们静默降档
   ///
-  /// 匿名（或票据失效）请求 `rate=0` 时服务端不报错，只把画质压到低档，
-  /// 并给一个 300 秒过期的地址。判据（也是 [verifyAuth] 用的判据）：
-  /// 流名后缀 `_4000/_2000/_900`（服务端实际授予的码率），或 `expire > 0`。
-  /// 只在请求了原画（rate==0）时判断：用户主动选低档不算降档。
-  void _checkDowgraded(String url, int requestedRate) {
-    if (requestedRate != 0) {
+  /// 判据以「响应里的 rate 字段」为准：它是服务端**实际授予**的档位。
+  /// 请求 0（原画）却回别的档，才算被压档；回 0 就是原画，没有问题。
+  ///
+  /// 旧判据（流名 `_4000/_2000/_900` 后缀、地址 `expire > 0`）实测不可用：
+  /// 1. 新接口的流名根本不再带这些后缀（形如 `475252r3X97Y5OTI.flv`）；
+  /// 2. `expire` 只是播放 token 的有效期，实测授权与匿名请求都是 300 秒，
+  ///    拿它当降档证据会把「已经拿到原画」误判成降档，进而误报「授权未生效」。
+  void _checkDowgraded(String url, int requestedRate, int? servedRate) {
+    if (servedRate != null) {
+      if (servedRate == requestedRate) {
+        return;
+      }
+      lastQualityDowgraded = true;
+      lastDowngradeLabel = _rateNames[servedRate] ?? "";
       return;
     }
+    // 响应没有 rate 字段（极老接口）才退回文件名后缀判据；
+    // expire 不再参与判断，见上面的说明。
     final fileName = Uri.decodeComponent(url.split('?').first.split('/').last);
     final suffix = RegExp(r'_(\d+)\.(?:flv|m3u8)$').firstMatch(fileName);
     if (suffix != null) {
       lastQualityDowgraded = true;
       lastDowngradeLabel = _rateSuffixLabel(suffix.group(1)!);
-      return;
-    }
-    final expire = _parseExpire(url);
-    if (expire != null && expire > 0) {
-      lastQualityDowgraded = true;
-      lastDowngradeLabel = "";
     }
   }
 
@@ -356,20 +369,14 @@ class DouyuSite implements LiveSite {
     }
   }
 
-  static int? _parseExpire(String url) {
-    final m = RegExp(r'[?&]expire=(\d+)').firstMatch(url);
-    if (m == null) {
-      return null;
-    }
-    return int.tryParse(m.group(1)!);
-  }
+
 
   /// 校验 dy_auth 是否真的有效（供账号页即时反馈）
   ///
   /// 不要用 www 站点的登录态接口判断 cookie（会误报），唯一可靠的验收标准
-  /// 是直接请求 getH5Play：能拿到「被降档」的证据 → 明确无效；
-  /// `expire > 0` → 明确无效；「无后缀 + expire=0」在单档房间匿名也成立，
-  /// 属于无法判断，返回 null，由调用方措辞为「已保存」。
+  /// 是直接请求 getH5Play 并看响应里的 `rate`：0 = 原画，票据生效；
+  /// 被换成别的档 = 票据没生效。响应没有 rate 字段（极老接口）才退回文件名判断，
+  /// 这时属于无法判断，返回 null，由调用方措辞为「已保存」。
   Future<bool?> verifyAuth(String roomId, {String args = ""}) async {
     if (_normalizeAuthValue(dyAuth).isEmpty) {
       return false;
@@ -389,19 +396,17 @@ class DouyuSite implements LiveSite {
       if (rtmpLive.isEmpty) {
         return null;
       }
-      final url = rtmpLive;
-      final fileName = Uri.decodeComponent(url.split('?').first.split('/').last);
+      // 唯一可信的验收标准：响应里的 rate 就是实际授予的档位
+      // 0 = 原画（票据生效）；被换成别的档 = 票据没生效
+      final served = data["rate"];
+      if (served is num) {
+        return served.toInt() == 0;
+      }
+      // 老接口没有 rate 字段时才退回文件名判据；expire 只是 token 有效期，不作数
+      final fileName = Uri.decodeComponent(rtmpLive.split('?').first.split('/').last);
       final suffix = RegExp(r'_(\d+)\.(?:flv|m3u8)$').firstMatch(fileName);
       if (suffix != null) {
         return false;
-      }
-      final expire = _parseExpire(url);
-      if (expire != null && expire > 0) {
-        return false;
-      }
-      final rates = data["multirates"];
-      if (rates is List && rates.length > 1) {
-        return true;
       }
       return null;
     } catch (_) {
@@ -437,6 +442,19 @@ class DouyuSite implements LiveSite {
       final rtmpLive = data["rtmp_live"].toString();
       if (rtmpUrl.isEmpty || rtmpLive.isEmpty) {
         return "";
+      }
+      // 记录服务端实际授予的档位：降档判定只认这个字段
+      final served = data["rate"];
+      if (served is num && lastServedRate == null) {
+        lastServedRate = served.toInt();
+        final rates = data["multirates"];
+        if (rates is List) {
+          for (var item in rates) {
+            if (item is Map && item["rate"] is num && item["name"] != null) {
+              _rateNames[(item["rate"] as num).toInt()] = item["name"].toString();
+            }
+          }
+        }
       }
       return "$rtmpUrl/${HtmlUnescape().convert(rtmpLive)}";
     } catch (_) {
