@@ -43,6 +43,9 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
   /// 切台后旧房间的请求可能晚到，代号对不上就整包丢弃，
   /// 否则旧房间的详情、清晰度、线路、弹幕会盖到新房间上（状态串台/双路弹幕）。
   int _roomToken = 0;
+
+  /// 斗鱼档位补拉定时器：转码档位是后来才开的，进房只拿到一档时定时再拉
+  Timer? _douyuQualityTimer;
   var online = 0.obs;
   var followed = false.obs;
 
@@ -224,6 +227,7 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
         return;
       }
       qualites.value = playQualites;
+      _watchDouyuQualites();
 
       
       var lastQualityName = PlayerMemory.instance.lastQuality(site.id);
@@ -267,6 +271,75 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     } catch (e) {
       Log.logPrint(e);
       SmartDialog.showToast("无法读取播放清晰度");
+    }
+  }
+
+  /// 斗鱼的转码档位是**后来才开**的：刚开播/人少时只回「原画」，过一阵才有
+  /// 蓝光/超清/高清（实测同一房间 40 分钟内从 2 档变 4 档）。进房只拿到一档时
+  /// 定时再拉几次，出现新档位就补进列表（只追加，不动当前选择和播放）。
+  void _watchDouyuQualites() {
+    _douyuQualityTimer?.cancel();
+    if (site.id != Constant.kDouyu) {
+      return;
+    }
+    if (qualites.length > 1) {
+      return;
+    }
+    final token = _roomToken;
+    var attempt = 0;
+    _douyuQualityTimer = Timer.periodic(const Duration(seconds: 15), (timer) async {
+      attempt++;
+      if (token != _roomToken || isClosed) {
+        timer.cancel();
+        return;
+      }
+      if (qualites.length > 1 || attempt > 4) {
+        timer.cancel();
+        return;
+      }
+      await tryRefreshDouyuQualites();
+      if (qualites.length > 1) {
+        timer.cancel();
+      }
+    });
+  }
+
+  /// 主动再拉一次斗鱼档位并合并进现有列表
+  Future<void> tryRefreshDouyuQualites() async {
+    if (site.id != Constant.kDouyu) {
+      return;
+    }
+    // 档位已经很全（>=3 档）就不用每次开面板都去多等一次请求
+    if (qualites.length > 2) {
+      return;
+    }
+    final d = detail.value;
+    final liveSite = site.liveSite;
+    if (d == null || liveSite is! DouyuSite) {
+      return;
+    }
+    final token = _roomToken;
+    final playing = currentQuality >= 0 && currentQuality < qualites.length
+        ? qualites[currentQuality].quality
+        : "";
+    try {
+      final fresh = await liveSite
+          .refreshPlayQualites(detail: d)
+          .timeout(const Duration(seconds: 4));
+      if (token != _roomToken || isClosed) {
+        return;
+      }
+      if (fresh.length <= qualites.length) {
+        return;
+      }
+      qualites.value = fresh;
+      final idx = qualites.indexWhere((q) => q.quality == playing);
+      if (idx >= 0) {
+        currentQuality = idx;
+      }
+      Log.d("斗鱼档位补全：${fresh.map((e) => e.quality).join(" / ")}");
+    } catch (_) {
+      // 补拉失败不影响正在播的流
     }
   }
 
@@ -943,6 +1016,7 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
 
   @override
   void onClose() {
+    _douyuQualityTimer?.cancel();
     liveDanmaku.stop();
 
     _stallDisposed = true;

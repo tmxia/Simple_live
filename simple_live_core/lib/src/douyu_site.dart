@@ -221,16 +221,60 @@ class DouyuSite implements LiveSite {
   Future<List<LivePlayQuality>> getPlayQualites({
     required LiveRoomDetail detail,
   }) async {
-    var data = await _getFreshPlayArgs(detail.roomId, fallback: detail.data);
+    final list = await _fetchQualites(detail.roomId, detail.data);
+    return _rememberQualites(detail.roomId, list);
+  }
+
+  /// 重新拉一次档位，并与本进程内见过的档位合并后返回
+  ///
+  /// 斗鱼的转码档位是**逐步开**的：刚开播/人少时接口只回「原画」，过一段时间
+  /// 才出现蓝光/超清/高清（实测同一房间 40 分钟内从 2 档变 4 档）。所以不能
+  /// 把进房那一刻的列表当成固定集合，需要能再拉一次并把新档位补进来。
+  Future<List<LivePlayQuality>> refreshPlayQualites({
+    required LiveRoomDetail detail,
+  }) async {
+    final list = await _fetchQualites(detail.roomId, detail.data);
+    return _rememberQualites(detail.roomId, list);
+  }
+
+  /// 已经见过的档位（按 rate 去重，先出现的顺序不变，新档位追加在后面）
+  final Map<String, List<LivePlayQuality>> _qualityMemo = {};
+
+  List<LivePlayQuality> _rememberQualites(
+    String roomId,
+    List<LivePlayQuality> incoming,
+  ) {
+    final memo = _qualityMemo.putIfAbsent(roomId, () => <LivePlayQuality>[]);
+    for (final item in incoming) {
+      final rate = item.data is DouyuPlayData ? (item.data as DouyuPlayData).rate : null;
+      final exists = memo.any(
+        (e) => e.data is DouyuPlayData && (e.data as DouyuPlayData).rate == rate,
+      );
+      if (!exists) {
+        memo.add(item);
+      }
+    }
+    if (_qualityMemo.length > 60) {
+      _qualityMemo.clear();
+      _qualityMemo[roomId] = List<LivePlayQuality>.from(incoming);
+    }
+    return List<LivePlayQuality>.from(_qualityMemo[roomId]!);
+  }
+
+  Future<List<LivePlayQuality>> _fetchQualites(
+    String roomId,
+    Object? fallback,
+  ) async {
+    var data = await _getFreshPlayArgs(roomId, fallback: fallback);
     // 注意：这里**不能**带 `ive=1`。实测 `ive=1` 会让服务端把画质压到
     // 960×540/1029kbps（比任何一档都低），既不是原画也不是「不过期线路」，
     // 属于用画质换稳定，已彻底移除；地址到期由上层重签续播处理。
     data += "&cdn=&rate=-1&ver=Douyu_223061205&iar=1&hevc=0&fa=0";
     List<LivePlayQuality> qualities = [];
     var result = await HttpClient.instance.postJson(
-      "https://www.douyu.com/lapi/live/getH5Play/${detail.roomId}",
+      "https://www.douyu.com/lapi/live/getH5Play/$roomId",
       data: data,
-      header: _playHeaders(detail.roomId),
+      header: _playHeaders(roomId),
       formUrlEncoded: true,
     );
     final errorCode = result is Map ? result["error"] : null;

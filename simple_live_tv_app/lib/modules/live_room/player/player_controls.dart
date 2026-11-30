@@ -8,6 +8,7 @@ import 'package:get/get.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 import 'package:simple_live_tv_app/app/app_focus_node.dart';
 import 'package:simple_live_tv_app/app/app_style.dart';
+import 'package:simple_live_tv_app/app/constant.dart';
 import 'package:simple_live_tv_app/app/controller/app_settings_controller.dart';
 import 'package:simple_live_tv_app/app/sites.dart';
 import 'package:simple_live_tv_app/app/utils.dart';
@@ -603,6 +604,25 @@ void showPlayerSettings(LiveRoomController controller) {
                     }
                   },
                 ),
+              ),
+              // 斗鱼只回一档时说明一下：不是漏抓，是主播没开转码（后续会自动补）
+              Obx(
+                () => controller.site.id == Constant.kDouyu &&
+                        controller.qualites.length == 1
+                    ? Padding(
+                        padding: AppStyle.edgeInsetsH20,
+                        child: Padding(
+                          padding: AppStyle.edgeInsetsT8,
+                          child: Text(
+                            "斗鱼当前只给这一档：主播没开转码，出现新档位会自动补上",
+                            style: AppStyle.textStyleWhite.copyWith(
+                              fontSize: 24.sp,
+                              color: Colors.grey,
+                            ),
+                          ),
+                        ),
+                      )
+                    : const SizedBox.shrink(),
               ),
 
               AppStyle.vGap32,

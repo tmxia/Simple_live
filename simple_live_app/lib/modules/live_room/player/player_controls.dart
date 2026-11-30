@@ -8,6 +8,7 @@ import 'package:media_kit_video/media_kit_video.dart';
 import 'package:canvas_danmaku/canvas_danmaku.dart';
 import 'package:remixicon/remixicon.dart';
 import 'package:simple_live_app/app/app_style.dart';
+import 'package:simple_live_app/app/constant.dart';
 import 'package:simple_live_app/app/controller/app_settings_controller.dart';
 import 'package:simple_live_app/app/sites.dart';
 import 'package:simple_live_app/app/utils.dart';
@@ -726,18 +727,31 @@ void showLinesInfo(LiveRoomController controller) {
   );
 }
 
-void showQualitesInfo(LiveRoomController controller) {
+void showQualitesInfo(LiveRoomController controller) async {
   if (controller.isVertical.value) {
     controller.showQualitySheet();
     return;
   }
+  // 斗鱼的档位可能刚刚才补开：打开面板前先补拉一次，别让用户看到过期的单档
+  await controller.tryRefreshDouyuQualites();
+  final douyuOnlyOne = controller.site.id == Constant.kDouyu &&
+      controller.qualites.length == 1;
   Utils.showRightDialog(
     title: "清晰度",
     useSystem: true,
     child: ListView.builder(
       padding: EdgeInsets.zero,
-      itemCount: controller.qualites.length,
+      itemCount: controller.qualites.length + (douyuOnlyOne ? 1 : 0),
       itemBuilder: (_, i) {
+        if (i >= controller.qualites.length) {
+          return const Padding(
+            padding: EdgeInsets.fromLTRB(16, 12, 16, 16),
+            child: Text(
+              "斗鱼当前只给这一档：主播没开转码，稍后会自动重新获取",
+              style: TextStyle(fontSize: 12, color: Colors.grey),
+            ),
+          );
+        }
         var item = controller.qualites[i];
         return ListTile(
           selected: controller.currentQuality == i,
