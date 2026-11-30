@@ -41,9 +41,6 @@ class DouyuSite implements LiveSite {
   /// rate → 档位名，来自同一次响应的 multirates
   final Map<int, String> _rateNames = {};
 
-  /// 票据是否实际未生效：取流被拒回退，或被静默降档
-  bool get authNotEffective => lastAuthRejected || lastQualityDowgraded;
-
   /// 进程内兜底设备号：App 层未注入时也保证同一进程内身份稳定。
   static final String _processFallbackDid = _generateHexDid(32);
 

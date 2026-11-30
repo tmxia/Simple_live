@@ -14,7 +14,6 @@ import 'package:simple_live_tv_app/app/log.dart';
 import 'package:simple_live_tv_app/app/sites.dart';
 import 'package:simple_live_tv_app/app/utils.dart';
 import 'package:simple_live_tv_app/modules/live_room/player/player_controller.dart';
-import 'package:simple_live_tv_app/services/douyu_account_service.dart';
 import 'package:simple_live_tv_app/services/db_service.dart';
 import 'package:simple_live_tv_app/services/follow_user_service.dart';
 
@@ -367,7 +366,6 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
       SmartDialog.showToast("无法读取播放地址");
       return;
     }
-    _checkDouyuAuth();
     playUrls.value = playUrl.urls;
     playHeaders = playUrl.headers;
     // 恢复该站点上次使用的线路（两端各自记忆，互不影响）
@@ -380,49 +378,6 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     _pictureStep = 0;
     _softwareDecoded = false;
     setPlayer();
-  }
-
-  /// 斗鱼票据没生效时提示一次
-  var _douyuAuthTipShown = false;
-
-  /// 匿名看斗鱼只提示一次，别每进一个房间都弹
-  static bool _douyuAnonymousTipShown = false;
-
-  void _checkDouyuAuth() {
-    if (site.id != Constant.kDouyu) {
-      return;
-    }
-    final liveSite = site.liveSite;
-    if (liveSite is! DouyuSite) {
-      return;
-    }
-    final account = DouyuAccountService.instance;
-    if (!account.hasAuth.value) {
-      // 本来就没填票据：是「没登录」而不是「授权失效」。斗鱼对匿名把原画压成
-      // 降档流是服务端行为，别再报「未生效」，说明怎么拿原画即可。
-      if (_douyuAnonymousTipShown) {
-        return;
-      }
-      _douyuAnonymousTipShown = true;
-      final label = liveSite.lastDowngradeLabel;
-      SmartDialog.showToast(
-          "斗鱼未登录：匿名只给${label.isEmpty ? "降档" : "「$label」"}画质，登录后可看原画");
-      return;
-    }
-    if (!liveSite.authNotEffective) {
-      // 这次确实拿到了票据对应的原画：清掉「已失效」，不用重进设置页
-      account.clearInvalid();
-      return;
-    }
-    if (_douyuAuthTipShown) {
-      return;
-    }
-    _douyuAuthTipShown = true;
-    final label = liveSite.lastDowngradeLabel;
-    SmartDialog.showToast(liveSite.lastAuthRejected
-        ? "斗鱼授权已失效，已按未登录取流，请在设置中重新填写或从手机同步"
-        : "斗鱼授权未生效，仅拿到${label.isEmpty ? "降档" : "「$label」"}画质");
-    account.markInvalid();
   }
 
   void changePlayLine(int index) {
