@@ -439,11 +439,7 @@ class SettingsPage extends GetView<SettingsController> {
           () => HighlightListTile(
             focusNode: controller.douyuFocusNode,
             title: "斗鱼账号",
-            subtitle: !DouyuAccountService.instance.hasAuth.value
-                ? "未登录，点按粘贴 dy_auth（匿名只给降档画质）"
-                : DouyuAccountService.instance.authInvalid.value
-                    ? "授权已失效，建议重新填写或从手机同步"
-                    : "已填写授权，可观看原画",
+            subtitle: DouyuAccountService.instance.statusText,
             leading: Image.asset(
               "assets/images/douyu.png",
               width: 64.w,

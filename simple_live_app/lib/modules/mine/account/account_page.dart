@@ -48,13 +48,7 @@ class AccountPage extends GetView<AccountController> {
                 height: 36,
               ),
               title: const Text("斗鱼直播"),
-              subtitle: Text(
-                !DouyuAccountService.instance.hasAuth.value
-                    ? "未登录（登录后可取原画，匿名只给降档流）"
-                    : DouyuAccountService.instance.authInvalid.value
-                        ? "授权已失效，建议重新登录"
-                        : "已填写授权（dy_auth）",
-              ),
+              subtitle: Text(DouyuAccountService.instance.statusText),
               trailing: DouyuAccountService.instance.hasAuth.value
                   ? const Icon(Icons.logout)
                   : const Icon(Icons.chevron_right),

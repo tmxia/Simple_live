@@ -78,6 +78,8 @@ class DouyuLoginController extends BaseController {
     Log.i("斗鱼票据获取成功（长度 ${value.length}）");
     DouyuAccountService.instance.setAuth(value);
     SmartDialog.showToast("斗鱼授权成功");
+    // 抓到票据就立刻实测一次：账号页直接显示「已生效：原画」或「未生效：被压到…」
+    unawaited(DouyuAccountService.instance.verify());
     Get.back();
   }
 
@@ -100,6 +102,7 @@ class DouyuLoginController extends BaseController {
       _pollTimer?.cancel();
       DouyuAccountService.instance.setAuth(value);
       SmartDialog.showToast("斗鱼授权成功");
+      unawaited(DouyuAccountService.instance.verify());
       Get.back();
     } finally {
       checking.value = false;

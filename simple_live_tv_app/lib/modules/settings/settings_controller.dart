@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_smart_dialog/flutter_smart_dialog.dart';
 import 'package:get/get.dart';
@@ -125,6 +127,8 @@ class SettingsController extends BaseController
     }
     service.setAuth(value);
     SmartDialog.showToast("斗鱼授权已保存");
+    // 保存后立刻用真实在播房间验一次，状态栏直接显示实测档位
+    unawaited(service.verify());
   }
 
   Future<_DouyuAction?> _showDouyuChoice() async {

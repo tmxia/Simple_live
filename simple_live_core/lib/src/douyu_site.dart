@@ -85,7 +85,10 @@ class DouyuSite implements LiveSite {
 
   /// 组装请求 Cookie：登录 cookie 原样保留；缺失 dy_did/acf_did/acf_devid 时补上
   /// 与签名一致的设备号，保证匿名请求也带稳定设备身份。
-  String get _deviceCookieHeader {
+  ///
+  /// [withAuth] 为 false 时故意不带 `dy_auth`：票据校验要做「带票/不带票」
+  /// 对照实验，靠参数控制而不是临时改 [dyAuth] 字段，避免影响并发的取流请求。
+  String _cookieHeaderFor({required bool withAuth}) {
     final trimmed = cookie.trim();
     final did = _deviceDid;
     var parts = <String>[];
@@ -100,19 +103,14 @@ class DouyuSite implements LiveSite {
     }
     // dy_auth 是完整登录态票据，独立于上面的设备号字段；
     // 若用户的登录 Cookie 里已经带了，就不要再重复追加。
-    final auth = _normalizeAuthValue(dyAuth);
-    if (auth.isNotEmpty && _cookieValue("dy_auth").isEmpty) {
-      parts.add("dy_auth=$auth");
+    if (withAuth) {
+      final auth = _normalizeAuthValue(dyAuth);
+      if (auth.isNotEmpty && _cookieValue("dy_auth").isEmpty) {
+        parts.add("dy_auth=$auth");
+      }
     }
     return parts.join("; ");
   }
-
-  Map<String, String> get _requestHeaders => {
-    'referer': 'https://www.douyu.com/',
-    'user-agent':
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-    if (_deviceCookieHeader.isNotEmpty) 'Cookie': _deviceCookieHeader,
-  };
 
   /// 清洗粘贴来的 dy_auth 值：去空白、去包裹引号、去结尾分号。
   /// 值本身是 base64 风格（可能含 `+` `/` `=` `.`），不做其它改写，
@@ -132,9 +130,18 @@ class DouyuSite implements LiveSite {
     return v;
   }
 
-  /// 取流请求头：在通用头基础上补房间 referer
-  Map<String, String> _playHeaders(String roomId) => {
-    ..._requestHeaders,
+  Map<String, String> get _requestHeaders => _requestHeadersFor(withAuth: true);
+
+  Map<String, String> _requestHeadersFor({required bool withAuth}) => {
+    'referer': 'https://www.douyu.com/',
+    'user-agent':
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+    if (_cookieHeaderFor(withAuth: withAuth).isNotEmpty)
+      'Cookie': _cookieHeaderFor(withAuth: withAuth),
+  };
+
+  Map<String, String> _playHeaders(String roomId, {bool withAuth = true}) => {
+    ..._requestHeadersFor(withAuth: withAuth),
     'referer': 'https://www.douyu.com/$roomId',
   };
 
@@ -371,46 +378,171 @@ class DouyuSite implements LiveSite {
 
 
 
-  /// 校验 dy_auth 是否真的有效（供账号页即时反馈）
+  /// 实测 `dy_auth` 是否真的生效（账号页即时反馈用）
   ///
-  /// 不要用 www 站点的登录态接口判断 cookie（会误报），唯一可靠的验收标准
-  /// 是直接请求 getH5Play 并看响应里的 `rate`：0 = 原画，票据生效；
-  /// 被换成别的档 = 票据没生效。响应没有 rate 字段（极老接口）才退回文件名判断，
-  /// 这时属于无法判断，返回 null，由调用方措辞为「已保存」。
-  Future<bool?> verifyAuth(String roomId, {String args = ""}) async {
+  /// 唯一可信的证据是 getH5Play 响应里的 `rate`（服务端**实际授予**的档位）：
+  /// 请求 `rate=0`，回 0 = 原画，被换成别的档 = 票据没生效。
+  /// 文件名后缀、地址 `expire` 都不能当证据（expire 只是 token 有效期，恒为 300）。
+  ///
+  /// 注意这个请求**必须带签名**（`v/did/tt/sign`）。以前由调用方传
+  /// `detail.data`，忘传就退化成无签名请求，服务端直接报错 → 永远 null，
+  /// 登录态判断等于没做。现在签名在内部自己取。
+  Future<DouyuAuthProbe> probeAuth(String roomId, {String args = ""}) async {
     if (_normalizeAuthValue(dyAuth).isEmpty) {
-      return false;
+      return const DouyuAuthProbe(ok: false, message: "未填写 dy_auth");
+    }
+    final signed = await _probeArgs(roomId, args);
+    if (signed == null) {
+      return const DouyuAuthProbe(ok: null, message: "签名获取失败，稍后重试");
+    }
+    final one = await _probePlayOnce(roomId, signed, withTicket: true);
+    if (one.rate == null) {
+      return DouyuAuthProbe(ok: null, message: one.error ?? "接口未返回档位，无法判断");
+    }
+    if (one.rate == 0) {
+      return DouyuAuthProbe(
+        ok: true,
+        servedRate: 0,
+        message: "已生效：原画（${one.name}）",
+      );
+    }
+    return DouyuAuthProbe(
+      ok: false,
+      servedRate: one.rate,
+      message: "未生效：被压到「${one.name}」",
+    );
+  }
+
+  /// 带对照组地判断票据是否生效：同一房间、同一份签名，分别带票与不带票各取一次
+  ///
+  /// 为什么要对照：有些房间的「原画」本来就不需要登录（实测 475252 匿名也回
+  /// rate=0），只看带票那一次会把假票据误判成「已生效」。同一房间匿名拿不到
+  /// 的档位，带票才拿到，才说明票据真的起作用；两次一样就说明这个房间区分不了，
+  /// 返回 null 交给调用方换房间。
+  Future<DouyuAuthProbe> probeAuthContrast(String roomId) async {
+    if (_normalizeAuthValue(dyAuth).isEmpty) {
+      return const DouyuAuthProbe(ok: false, message: "未填写 dy_auth");
+    }
+    final signed = await _probeArgs(roomId, "");
+    if (signed == null) {
+      return const DouyuAuthProbe(ok: null, message: "签名获取失败，稍后重试");
+    }
+    final withTicket = await _probePlayOnce(roomId, signed, withTicket: true);
+    if (withTicket.rate == null) {
+      return DouyuAuthProbe(
+        ok: null,
+        message: withTicket.error ?? "接口未返回档位，无法判断",
+      );
+    }
+    final anonymous = await _probePlayOnce(roomId, signed, withTicket: false);
+    final anonRate = anonymous.rate;
+    if (anonRate == null) {
+      // 对照失败就退回单次结论，至少给个可读状态
+      if (withTicket.rate == 0) {
+        return DouyuAuthProbe(
+          ok: true,
+          servedRate: 0,
+          message: "已生效：原画（${withTicket.name}）",
+        );
+      }
+      return DouyuAuthProbe(
+        ok: false,
+        servedRate: withTicket.rate,
+        message: "未生效：被压到「${withTicket.name}」",
+      );
+    }
+    if (anonRate == withTicket.rate) {
+      if (withTicket.rate == 0) {
+        return DouyuAuthProbe(
+          ok: null,
+          servedRate: 0,
+          message: "该房间匿名也给原画，无法判断票据是否生效",
+        );
+      }
+      return DouyuAuthProbe(
+        ok: false,
+        servedRate: withTicket.rate,
+        message: "未生效：与匿名一致，仅「${withTicket.name}」",
+      );
+    }
+    if (withTicket.rate == 0) {
+      return DouyuAuthProbe(
+        ok: true,
+        servedRate: 0,
+        message: "已生效：原画（${withTicket.name}），匿名只给「${anonymous.name}」",
+      );
+    }
+    return DouyuAuthProbe(
+      ok: false,
+      servedRate: withTicket.rate,
+      message: "未生效：带票只给「${withTicket.name}」，匿名「${anonymous.name}」",
+    );
+  }
+
+  /// 兼容旧调用：只关心三态结论
+  Future<bool?> verifyAuth(String roomId, {String args = ""}) async {
+    final probe = await probeAuth(roomId, args: args);
+    return probe.ok;
+  }
+
+  Future<String?> _probeArgs(String roomId, String args) async {
+    final passed = args.trim();
+    if (passed.isNotEmpty) {
+      return passed;
     }
     try {
-      var result = await HttpClient.instance.postJson(
-        "https://www.douyu.com/lapi/live/getH5Play/$roomId",
-        data: "$args&cdn=$kPreferredCdn&rate=0",
-        header: _playHeaders(roomId),
-        formUrlEncoded: true,
-      );
-      final data = result is Map ? result["data"] : null;
-      if (data is! Map) {
-        return null;
-      }
-      final rtmpLive = data["rtmp_live"]?.toString() ?? "";
-      if (rtmpLive.isEmpty) {
-        return null;
-      }
-      // 唯一可信的验收标准：响应里的 rate 就是实际授予的档位
-      // 0 = 原画（票据生效）；被换成别的档 = 票据没生效
-      final served = data["rate"];
-      if (served is num) {
-        return served.toInt() == 0;
-      }
-      // 老接口没有 rate 字段时才退回文件名判据；expire 只是 token 有效期，不作数
-      final fileName = Uri.decodeComponent(rtmpLive.split('?').first.split('/').last);
-      final suffix = RegExp(r'_(\d+)\.(?:flv|m3u8)$').firstMatch(fileName);
-      if (suffix != null) {
-        return false;
-      }
-      return null;
+      return await _getFreshPlayArgs(roomId, fallback: null);
     } catch (_) {
       return null;
+    }
+  }
+
+  /// 发一次 `rate=0` 的取流请求，只关心服务端授予的档位
+  Future<_DouyuPlayProbe> _probePlayOnce(
+    String roomId,
+    String signed, {
+    required bool withTicket,
+  }) async {
+    try {
+      final result = await HttpClient.instance.postJson(
+        "https://www.douyu.com/lapi/live/getH5Play/$roomId",
+        data: "$signed&cdn=$kPreferredCdn&rate=0",
+        header: _playHeaders(roomId, withAuth: withTicket),
+        formUrlEncoded: true,
+      );
+      final errorCode = result is Map ? result["error"] : null;
+      if (errorCode != null && errorCode.toString() != "0") {
+        return _DouyuPlayProbe(
+          error: "服务端拒绝：${result is Map ? (result["msg"] ?? errorCode) : errorCode}",
+        );
+      }
+      final data = result is Map ? result["data"] : null;
+      if (data is! Map) {
+        return const _DouyuPlayProbe(error: "服务端未返回播放信息");
+      }
+      final served = data["rate"];
+      if (served is! num) {
+        return const _DouyuPlayProbe(error: "接口未返回档位，无法判断");
+      }
+      final rate = served.toInt();
+      var name = "rate=$rate";
+      final rates = data["multirates"];
+      if (rates is List) {
+        for (var item in rates) {
+          if (item is Map &&
+              item["rate"] is num &&
+              (item["rate"] as num).toInt() == rate) {
+            final label = item["name"]?.toString() ?? "";
+            if (label.isNotEmpty) {
+              name = label;
+            }
+            break;
+          }
+        }
+      }
+      return _DouyuPlayProbe(rate: rate, name: name);
+    } catch (e) {
+      return _DouyuPlayProbe(error: "校验请求失败：$e");
     }
   }
 
@@ -770,7 +902,25 @@ class DouyuPlayData {
   final int rate;
   final List<String> cdns;
   DouyuPlayData(this.rate, this.cdns);
+}
 
-  
+/// 一次斗鱼票据校验的可观测结论
+///
+/// [ok] 三态：true 明确生效 / false 明确未生效 / null 无法判断。
+/// [message] 是给界面直接显示的一句话，带上实测到的档位，避免「已填写授权」
+/// 这种没有信息量的状态。
+/// 单次取流探测的原始结果（内部用）
+class _DouyuPlayProbe {
+  const _DouyuPlayProbe({this.rate, this.name = "", this.error});
+  final int? rate;
+  final String name;
+  final String? error;
+}
 
+class DouyuAuthProbe {
+  const DouyuAuthProbe({this.ok, required this.message, this.servedRate});
+
+  final bool? ok;
+  final String message;
+  final int? servedRate;
 }

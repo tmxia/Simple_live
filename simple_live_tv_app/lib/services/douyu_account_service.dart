@@ -17,6 +17,12 @@ class DouyuAccountService extends GetxService {
   var hasAuth = false.obs;
   var authInvalid = false.obs;
 
+  /// 最近一次主动校验的结论：true 生效 / false 未生效 / null 未校验或无法判断
+  var authOk = Rxn<bool>();
+
+  /// 校验结论的一句话说明（带实测档位）
+  var authCheckText = "".obs;
+
   @override
   void onInit() {
     auth = LocalStorageService.instance
@@ -63,6 +69,8 @@ class DouyuAccountService extends GetxService {
         .setValue(LocalStorageService.kDouyuAuth, value);
     hasAuth.value = value.isNotEmpty;
     authInvalid.value = false;
+    authOk.value = null;
+    authCheckText.value = "";
     applyToSite();
   }
 
@@ -71,6 +79,8 @@ class DouyuAccountService extends GetxService {
     LocalStorageService.instance.setValue(LocalStorageService.kDouyuAuth, "");
     hasAuth.value = false;
     authInvalid.value = false;
+    authOk.value = null;
+    authCheckText.value = "";
     applyToSite();
   }
 
@@ -83,5 +93,66 @@ class DouyuAccountService extends GetxService {
   /// 取流确认票据生效时调用：清掉「已失效」，不重启也能恢复
   void clearInvalid() {
     authInvalid.value = false;
+  }
+
+  /// 设置页直接显示的一句话状态（把「填了」和「真生效」分开）
+  String get statusText {
+    if (!hasAuth.value) {
+      return "未登录，点按粘贴 dy_auth（匿名只给降档画质）";
+    }
+    final detail = authCheckText.value;
+    if (detail.isNotEmpty) {
+      return detail;
+    }
+    if (authInvalid.value) {
+      return "授权已失效，建议重新填写或从手机同步";
+    }
+    return "已填写授权，可观看原画";
+  }
+
+  /// 用推荐列表里第一个在播房间实测票据：true 生效 / false 未生效 / null 无法判断
+  ///
+  /// TV 端过去完全没有这一步，填完只能显示「已填写授权」，是不是真生效没人知道。
+  Future<bool?> verify({String? roomId}) async {
+    final site = Sites.allSites[Constant.kDouyu]?.liveSite;
+    if (site is! DouyuSite || auth.isEmpty) {
+      authOk.value = null;
+      authCheckText.value = "";
+      return false;
+    }
+    DouyuAuthProbe? probe;
+    if (roomId != null && roomId.isNotEmpty) {
+      probe = await site.probeAuthContrast(roomId);
+    } else {
+      try {
+        final rooms = await site.getRecommendRooms();
+        var tried = 0;
+        for (final item in rooms.items) {
+          if (item.roomId.isEmpty || tried >= 3) {
+            continue;
+          }
+          tried++;
+          final p = await site.probeAuthContrast(item.roomId);
+          probe = p;
+          // 有明确结论就停；房间本身区分不了（如匿名也给原画）就换下一个
+          if (p.ok != null) {
+            break;
+          }
+        }
+      } catch (_) {
+        // 推荐列表拿不到就放弃校验，不影响已保存的票据
+      }
+    }
+    if (probe == null) {
+      return null;
+    }
+    authOk.value = probe.ok;
+    authCheckText.value = probe.message;
+    if (probe.ok == false) {
+      authInvalid.value = true;
+    } else if (probe.ok == true) {
+      authInvalid.value = false;
+    }
+    return probe.ok;
   }
 }
