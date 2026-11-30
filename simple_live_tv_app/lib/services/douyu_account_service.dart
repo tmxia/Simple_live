@@ -79,4 +79,9 @@ class DouyuAccountService extends GetxService {
       authInvalid.value = true;
     }
   }
+
+  /// 取流确认票据生效时调用：清掉「已失效」，不重启也能恢复
+  void clearInvalid() {
+    authInvalid.value = false;
+  }
 }

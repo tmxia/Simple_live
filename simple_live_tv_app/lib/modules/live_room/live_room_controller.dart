@@ -311,12 +311,37 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
 
   /// 斗鱼票据没生效时提示一次
   var _douyuAuthTipShown = false;
+
+  /// 匿名看斗鱼只提示一次，别每进一个房间都弹
+  static bool _douyuAnonymousTipShown = false;
+
   void _checkDouyuAuth() {
-    if (site.id != Constant.kDouyu || _douyuAuthTipShown) {
+    if (site.id != Constant.kDouyu) {
       return;
     }
     final liveSite = site.liveSite;
-    if (liveSite is! DouyuSite || !liveSite.authNotEffective) {
+    if (liveSite is! DouyuSite) {
+      return;
+    }
+    final account = DouyuAccountService.instance;
+    if (!account.hasAuth.value) {
+      // 本来就没填票据：是「没登录」而不是「授权失效」。斗鱼对匿名把原画压成
+      // 降档流是服务端行为，别再报「未生效」，说明怎么拿原画即可。
+      if (_douyuAnonymousTipShown) {
+        return;
+      }
+      _douyuAnonymousTipShown = true;
+      final label = liveSite.lastDowngradeLabel;
+      SmartDialog.showToast(
+          "斗鱼未登录：匿名只给${label.isEmpty ? "降档" : "「$label」"}画质，登录后可看原画");
+      return;
+    }
+    if (!liveSite.authNotEffective) {
+      // 这次确实拿到了票据对应的原画：清掉「已失效」，不用重进设置页
+      account.clearInvalid();
+      return;
+    }
+    if (_douyuAuthTipShown) {
       return;
     }
     _douyuAuthTipShown = true;
@@ -324,7 +349,7 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     SmartDialog.showToast(liveSite.lastAuthRejected
         ? "斗鱼授权已失效，已按未登录取流，请在设置中重新填写或从手机同步"
         : "斗鱼授权未生效，仅拿到${label.isEmpty ? "降档" : "「$label」"}画质");
-    DouyuAccountService.instance.markInvalid();
+    account.markInvalid();
   }
 
   void changePlayLine(int index) {
