@@ -63,16 +63,16 @@ class DouyuSite implements LiveSite {
     return "";
   }
 
-  /// 参与签名的设备号：优先登录 cookie 的 acf_did 或 acf_devid（与请求 Cookie 身份一致），
-  /// 其次 App 注入的持久化 deviceId，最后进程内随机值。
+  /// 参与签名的设备号：优先登录 cookie 的 dy_did（网页播放器签名用的就是它），
+  /// 其次 acf_did / acf_devid，再其次 App 注入的持久化 deviceId，最后进程内随机值。
+  /// 三个来源必须与请求 Cookie 里的同一个键一致，否则签名身份和票据身份对不上，
+  /// 服务端只当未登录处理（原画拿不到，但不会报错）。
   String get _deviceDid {
-    final fromCookie = _cookieValue("acf_did");
-    if (fromCookie.isNotEmpty) {
-      return fromCookie;
-    }
-    final fromDevId = _cookieValue("acf_devid");
-    if (fromDevId.isNotEmpty) {
-      return fromDevId;
+    for (var key in const ["dy_did", "acf_did", "acf_devid"]) {
+      final value = _cookieValue(key);
+      if (value.isNotEmpty) {
+        return value;
+      }
     }
     if (deviceId.trim().isNotEmpty) {
       return deviceId.trim();
@@ -80,33 +80,83 @@ class DouyuSite implements LiveSite {
     return _processFallbackDid;
   }
 
+  /// 真正的登录态与否：斗鱼网页登录的核心凭证是 `acf_uid` + `acf_auth`，
+  /// 单给一个 `dy_auth` 时服务端按未登录处理（实测：只带 dy_auth 与完全不带
+  /// Cookie 的取流结果一模一样，都是被压到「蓝光4M」，且没有任何报错）。
+  bool get hasLoginCookie {
+    if (_cookieValue("acf_uid").isNotEmpty &&
+        _cookieValue("acf_auth").isNotEmpty) {
+      return true;
+    }
+    return _cookieValue("dy_auth").isNotEmpty;
+  }
+
+  /// 登录 UID（展示用，取不到返回空串）
+  String get loginUid {
+    final uid = _cookieValue("acf_uid");
+    if (uid.isNotEmpty) {
+      return uid;
+    }
+    return _cookieValue("uid");
+  }
+
+  /// 登录态专属的 Cookie 键：做「带票/不带票」对照时必须整组摘掉，
+  /// 只摘 dy_auth 会留下 acf_uid/acf_auth，等于对照实验里两边都是登录态。
+  static const List<String> _loginCookieKeys = [
+    "dy_auth",
+    "acf_uid",
+    "acf_auth",
+    "acf_stamp",
+    "uid",
+    "uid_tt",
+    "uid_tt_ss",
+    "sid",
+    "ssid",
+    "token",
+    "dysectoken",
+  ];
+
   /// 组装请求 Cookie：登录 cookie 原样保留；缺失 dy_did/acf_did/acf_devid 时补上
   /// 与签名一致的设备号，保证匿名请求也带稳定设备身份。
   ///
   /// [withAuth] 为 false 时故意不带 `dy_auth`：票据校验要做「带票/不带票」
   /// 对照实验，靠参数控制而不是临时改 [dyAuth] 字段，避免影响并发的取流请求。
   String _cookieHeaderFor({required bool withAuth}) {
-    final trimmed = cookie.trim();
     final did = _deviceDid;
-    var parts = <String>[];
-    if (trimmed.isNotEmpty) {
-      parts.add(trimmed);
+    // 按 cookie 串拆成有序键值对：整条登录 Cookie（acf_uid/acf_auth/acf_stamp/
+    // dy_auth/登录 token…）原样保留，只做去重与设备号补齐。
+    final ordered = <String, String>{};
+    for (var part in cookie.split(";")) {
+      final kv = part.trim();
+      final index = kv.indexOf("=");
+      if (index <= 0) {
+        continue;
+      }
+      final key = kv.substring(0, index).trim();
+      final value = kv.substring(index + 1).trim();
+      if (key.isEmpty || value.isEmpty) {
+        continue;
+      }
+      ordered.putIfAbsent(key, () => value);
     }
-    if (_cookieValue("dy_did").isEmpty) {
-      parts.add("dy_did=$did");
-    }
-    if (_cookieValue("acf_did").isEmpty && _cookieValue("acf_devid").isEmpty) {
-      parts.add("acf_did=$did");
-    }
-    // dy_auth 是完整登录态票据，独立于上面的设备号字段；
-    // 若用户的登录 Cookie 里已经带了，就不要再重复追加。
-    if (withAuth) {
+    if (!withAuth) {
+      // 匿名对照组：整组登录凭证摘掉，否则对照两边都是登录态，实验无效。
+      for (var key in _loginCookieKeys) {
+        ordered.remove(key);
+      }
+    } else {
       final auth = _normalizeAuthValue(dyAuth);
-      if (auth.isNotEmpty && _cookieValue("dy_auth").isEmpty) {
-        parts.add("dy_auth=$auth");
+      if (auth.isNotEmpty) {
+        // 单独填了 dy_auth 时补进 Cookie（已有同名键以 Cookie 里的为准）
+        ordered.putIfAbsent("dy_auth", () => auth);
       }
     }
-    return parts.join("; ");
+    // 设备号与签名保持同一来源，避免"签名用 A、Cookie 给 B"
+    ordered.putIfAbsent("dy_did", () => did);
+    if (!ordered.containsKey("acf_did") && !ordered.containsKey("acf_devid")) {
+      ordered["acf_did"] = did;
+    }
+    return ordered.entries.map((e) => "${e.key}=${e.value}").join("; ");
   }
 
   /// 清洗粘贴来的 dy_auth 值：去空白、去包裹引号、去结尾分号。
@@ -450,8 +500,18 @@ class DouyuSite implements LiveSite {
     return DouyuAuthProbe(
       ok: false,
       servedRate: one.rate,
-      message: "未生效：被压到「${one.name}」",
+      message: _servedLowerMessage(one.name),
     );
+  }
+
+  /// 拿到比原画低的档位时，给出**不误导**的一句话：
+  /// 只填了 dy_auth（缺 acf_uid/acf_auth）就说清是凭证不全；
+  /// 整条登录 Cookie 都带了还拿不到，就如实说是这个房间/账号没给原画。
+  String _servedLowerMessage(String servedName) {
+    if (loginUid.isNotEmpty && _cookieValue("acf_auth").isNotEmpty) {
+      return "已登录（UID $loginUid），该房间只给「$servedName」";
+    }
+    return "只带了 dy_auth，缺 acf_uid/acf_auth，服务端按未登录处理：仅「$servedName」";
   }
 
   /// 带对照组地判断票据是否生效：同一房间、同一份签名，分别带票与不带票各取一次

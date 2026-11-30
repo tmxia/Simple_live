@@ -32,7 +32,8 @@ class DouyuLoginPage extends GetView<DouyuLoginController> {
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
             child: const Text(
               "在下方完成斗鱼登录（扫码/账号密码均可）。\n"
-              "登录成功后会自动抓取 dy_auth 并返回；也可点右上角「已完成登录」手动检测。",
+              "登录成功后会自动抓取整条登录 Cookie（acf_uid/acf_auth/dy_auth）并返回；"
+              "也可点右上角「已完成登录」手动检测。",
               style: TextStyle(fontSize: 12),
             ),
           ),

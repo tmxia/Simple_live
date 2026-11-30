@@ -144,12 +144,13 @@ class SyncDeviceController extends BaseController {
   void syncDouyuAccount() async {
     try {
       final service = DouyuAccountService.instance;
-      if (!service.hasAuth.value || service.auth.isEmpty) {
+      final payload = service.cookie.isNotEmpty ? service.cookie : service.auth;
+      if (!service.hasAuth.value || payload.isEmpty) {
         SmartDialog.showToast("未登录斗鱼，请先在账号管理中登录");
         return;
       }
       SmartDialog.showLoading(msg: "同步中...");
-      await request.syncDouyuAccount(client, service.auth);
+      await request.syncDouyuAccount(client, payload);
       SmartDialog.showToast("已同步斗鱼账号");
     } catch (e) {
       SmartDialog.showToast("同步失败:$e");

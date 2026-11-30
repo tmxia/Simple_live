@@ -69,13 +69,13 @@ class DouyuLoginController extends BaseController {
     if (_done) {
       return;
     }
-    final value = await _collectAuth(uri);
+    final value = await _collectCookie(uri);
     if (value.isEmpty) {
       return;
     }
     _done = true;
     _pollTimer?.cancel();
-    Log.i("斗鱼票据获取成功（长度 ${value.length}）");
+    Log.i("斗鱼登录 Cookie 获取成功（长度 ${value.length}，含 acf_uid=${value.contains("acf_uid=")}）");
     DouyuAccountService.instance.setAuth(value);
     SmartDialog.showToast("斗鱼授权成功");
     // 抓到票据就立刻实测一次：账号页直接显示「已生效：原画」或「未生效：被压到…」
@@ -91,7 +91,7 @@ class DouyuLoginController extends BaseController {
     checking.value = true;
     var uri = await webViewController?.getUrl();
     try {
-      final value = await _collectAuth(uri);
+      final value = await _collectCookie(uri);
       if (value.isEmpty) {
         if (manual) {
           SmartDialog.showToast("尚未检测到斗鱼登录，请先在页面内完成登录");
@@ -109,8 +109,13 @@ class DouyuLoginController extends BaseController {
     }
   }
 
-  /// 按候选域名逐个取 Cookie，返回 `dy_auth` 的纯值（取不到返回空串）
-  Future<String> _collectAuth(Uri? current) async {
+  /// 按候选域名逐个取 Cookie，合并成**整条**登录 Cookie 串返回
+  ///
+  /// 关键点：以前这里只挑 `dy_auth` 一个字段，`acf_uid` / `acf_auth` /
+  /// `acf_stamp` 全部丢掉。实测只带 `dy_auth` 的取流结果与完全匿名一致
+  /// （都被压到「蓝光4M」且不报错），所以必须整组带上，否则"登录成功"
+  /// 在服务端看来仍然是未登录。
+  Future<String> _collectCookie(Uri? current) async {
     final candidates = <String>[
       if (current != null &&
           current.host.endsWith("douyu.com") &&
@@ -121,19 +126,28 @@ class DouyuLoginController extends BaseController {
       "https://douyu.com/",
       "https://passport.douyu.com/",
     ];
+    final merged = <String, String>{};
     for (var url in candidates) {
       try {
         final cookies = await cookieManager.getCookies(url: WebUri(url));
         for (var c in cookies) {
-          if (c.name == "dy_auth" && c.value.isNotEmpty) {
-            return DouyuAccountService.parseAuth(c.value);
+          if (c.name.isEmpty || c.value.isEmpty) {
+            continue;
           }
+          merged.putIfAbsent(c.name, () => c.value);
         }
       } catch (e) {
         Log.i("斗鱼 Cookie 读取失败($url): $e");
       }
     }
-    return "";
+    if (merged.isEmpty) {
+      return "";
+    }
+    // 认不出登录态就认为还没登录成功：只抓到 dy_did 这类设备号时不要误报成功
+    if (!merged.containsKey("acf_uid") && !merged.containsKey("dy_auth")) {
+      return "";
+    }
+    return merged.entries.map((e) => "${e.key}=${e.value}").join("; ");
   }
 
   void reload() {

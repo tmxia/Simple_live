@@ -114,15 +114,15 @@ class SettingsController extends BaseController
     }
     final input = await Utils.showEditTextDialog(
       "",
-      title: "填写 dy_auth",
-      hintText: "粘贴 dy_auth 的值，或整行 Cookie",
+      title: "填写斗鱼登录 Cookie",
+      hintText: "粘贴整条 Cookie（含 acf_uid/acf_auth）；只贴 dy_auth 也能存，但原画多半拿不到",
     );
     if (input == null || input.trim().isEmpty) {
       return;
     }
-    final value = DouyuAccountService.parseAuth(input);
+    final value = DouyuAccountService.parseCookie(input);
     if (value.isEmpty) {
-      SmartDialog.showToast("未识别到 dy_auth，请检查输入内容");
+      SmartDialog.showToast("未识别到登录 Cookie，请检查输入内容");
       return;
     }
     service.setAuth(value);

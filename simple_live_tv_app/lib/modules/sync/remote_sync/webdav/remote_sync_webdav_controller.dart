@@ -199,13 +199,20 @@ class RemoteSyncWebDAVController extends GetxController {
         accounts["douyin"] = douyin;
         LocalStorageService.instance.setValue(LocalStorageService.kDouyinCookie, douyin);
       }
-      // 斗鱼只存票据：优先内存态（刚同步/粘贴过），再回退持久化
-      final douyu = LocalStorageService.instance
-              .getValue(LocalStorageService.kDouyuAuth, "")
-              .isNotEmpty
-          ? LocalStorageService.instance
-              .getValue(LocalStorageService.kDouyuAuth, "")
-          : DouyuAccountService.instance.auth;
+      // 斗鱼：整条登录 Cookie 优先（acf_uid/acf_auth/dy_auth），
+      // 旧字段 kDouyuAuth 只有 dy_auth，作为兜底
+      var douyu = LocalStorageService.instance
+          .getValue(LocalStorageService.kDouyuCookie, "");
+      if (douyu.isEmpty) {
+        douyu = DouyuAccountService.instance.cookie;
+      }
+      if (douyu.isEmpty) {
+        douyu = LocalStorageService.instance
+            .getValue(LocalStorageService.kDouyuAuth, "");
+      }
+      if (douyu.isEmpty) {
+        douyu = DouyuAccountService.instance.auth;
+      }
       if (douyu.isNotEmpty) accounts["douyu"] = douyu;
       final huya = pick(
         LocalStorageService.instance.getValue(LocalStorageService.kHuyaCookie, ""),
@@ -395,12 +402,18 @@ class RemoteSyncWebDAVController extends GetxController {
             try { Get.find<BiliBiliAccountService>().setCookie(cookie); } catch (_) {}
           }
           if (accounts['douyu'] != null) {
-            final auth = accounts['douyu'] as String;
+            final raw = accounts['douyu'] as String;
             try {
-              Get.find<DouyuAccountService>().setAuth(auth);
+              Get.find<DouyuAccountService>().setAuth(raw);
             } catch (_) {
-              LocalStorageService.instance
-                  .setValue(LocalStorageService.kDouyuAuth, auth);
+              LocalStorageService.instance.setValue(
+                LocalStorageService.kDouyuCookie,
+                DouyuAccountService.parseCookie(raw),
+              );
+              LocalStorageService.instance.setValue(
+                LocalStorageService.kDouyuAuth,
+                DouyuAccountService.parseAuth(raw),
+              );
             }
           }
           if (accounts['douyin'] != null) {

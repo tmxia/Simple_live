@@ -240,8 +240,8 @@ class AccountController extends GetxController {
           ),
           ListTile(
             leading: const Icon(Icons.key_outlined),
-            title: const Text("粘贴 dy_auth"),
-            subtitle: const Text("手动粘贴票据值，或整行 Cookie"),
+            title: const Text("粘贴登录 Cookie"),
+            subtitle: const Text("整条 Cookie（acf_uid/acf_auth/dy_auth）效果最好"),
             trailing: const Icon(Icons.chevron_right),
             onTap: () {
               Get.back();
@@ -256,15 +256,15 @@ class AccountController extends GetxController {
   void doDouyuAuthLogin() async {
     var input = await Utils.showEditTextDialog(
       "",
-      title: "请输入斗鱼 dy_auth",
-      hintText: "dy_auth=xxx 或整行 Cookie 均可",
+      title: "请输入斗鱼登录 Cookie",
+      hintText: "粘贴整条 Cookie（含 acf_uid/acf_auth）；只贴 dy_auth 也能存，但大概率拿不到原画",
     );
     if (input == null || input.trim().isEmpty) {
       return;
     }
-    final value = DouyuAccountService.parseAuth(input);
+    final value = DouyuAccountService.parseCookie(input);
     if (value.isEmpty) {
-      SmartDialog.showToast("未识别到 dy_auth，请检查输入内容");
+      SmartDialog.showToast("未识别到登录 Cookie，请检查输入内容");
       return;
     }
     DouyuAccountService.instance.setAuth(value);

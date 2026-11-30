@@ -6,17 +6,24 @@ import 'package:simple_live_shared/simple_live_shared.dart';
 
 /// 斗鱼账号服务
 ///
-/// 斗鱼只需要一个字段：`dy_auth`。它是 HttpOnly 票据，`document.cookie`
-/// 读不到，只能从 WebView 的原生 Cookie 存储里取，或让用户从浏览器
-/// DevTools / 抓包里复制。这里负责保存、注入 [DouyuSite] 与失效提示。
+/// 斗鱼网页端的登录态是**一组** Cookie：`acf_uid` + `acf_auth` + `acf_stamp`
+/// 是核心凭证，`dy_auth` 只是其中一张票。实测只带 `dy_auth`（或干脆不带）
+/// 时服务端返回的档位完全一样（都被压到「蓝光4M」且不报错），说明单靠
+/// `dy_auth` 根本没被当作登录态 —— 这也是"登录了却拿不到原画"的根因。
+///
+/// 因此这里保存**整条** Cookie 串（不再只抽一个字段），并在登录/粘贴时
+/// 原样注入 [DouyuSite.cookie]，`dy_auth` 仍单独保存以兼容旧数据和同步。
 class DouyuAccountService extends GetxService {
   static DouyuAccountService get instance =>
       Get.find<DouyuAccountService>();
 
-  /// 纯票据值（不含 `dy_auth=` 前缀）
+  /// 整条登录 Cookie（`acf_uid=...; acf_auth=...; dy_auth=...; dy_did=...`）
+  var cookie = "";
+
+  /// `dy_auth` 纯值（不含 `dy_auth=` 前缀），兼容旧逻辑与旧存储
   var auth = "";
 
-  /// 是否已填写票据（不代表服务端已确认有效）
+  /// 是否已填写登录信息（不代表服务端已确认有效）
   var hasAuth = false.obs;
 
   /// 取流时被服务端拒绝/静默降档后置为 true，用于界面提示「授权可能已失效」
@@ -28,16 +35,89 @@ class DouyuAccountService extends GetxService {
   /// 校验结论的一句话说明（带实测档位，例如「已生效：原画（原画2K60）」）
   var authCheckText = "".obs;
 
+  /// 从 Cookie 串里取一个键的值
+  static String cookieValue(String cookieStr, String key) {
+    for (var part in cookieStr.split(";")) {
+      final kv = part.trim();
+      final index = kv.indexOf("=");
+      if (index <= 0) {
+        continue;
+      }
+      if (kv.substring(0, index).trim() == key) {
+        return kv.substring(index + 1).trim();
+      }
+    }
+    return "";
+  }
+
+  /// 登录 UID（账号页展示用，取不到返回空串）
+  String get loginUid {
+    final fromCookie = cookieValue(cookie, "acf_uid");
+    if (fromCookie.isNotEmpty) {
+      return fromCookie;
+    }
+    return cookieValue(cookie, "uid");
+  }
+
   @override
   void onInit() {
+    cookie = LocalStorageService.instance
+        .getValue(LocalStorageService.kDouyuCookie, "");
     auth = LocalStorageService.instance
         .getValue(LocalStorageService.kDouyuAuth, "");
-    hasAuth.value = auth.isNotEmpty;
+    // 旧版本只存了 dy_auth：迁移成整条 Cookie 的写法，逻辑统一
+    if (cookie.isEmpty && auth.isNotEmpty) {
+      cookie = "dy_auth=$auth";
+    }
+    if (cookie.isNotEmpty) {
+      final fromCookie = cookieValue(cookie, "dy_auth");
+      if (fromCookie.isNotEmpty) {
+        auth = fromCookie;
+      }
+    }
+    hasAuth.value = cookie.isNotEmpty || auth.isNotEmpty;
     applyToSite();
     super.onInit();
   }
 
-  /// 从用户输入中抽出 dy_auth：支持纯值、`dy_auth=xxx`、整行（整段）Cookie
+  /// 归一化登录 Cookie：支持整条 Cookie、`Cookie: a=1; b=2`、纯 `dy_auth` 值
+  static String parseCookie(String input) {
+    var value = input.trim();
+    if (value.isEmpty) {
+      return "";
+    }
+    value = value.replaceFirst(RegExp(r'^[Cc]ookie:\s*'), "");
+    value = value.replaceAll(RegExp(r'[\r\n]+'), "; ");
+    if (!value.contains("=")) {
+      // 用户只贴了 dy_auth 的值
+      final bare = _normalizeAuthValue(value);
+      return bare.isEmpty ? "" : "dy_auth=$bare";
+    }
+    final ordered = <String, String>{};
+    for (var part in value.split(";")) {
+      final kv = part.trim();
+      final index = kv.indexOf("=");
+      if (index <= 0) {
+        continue;
+      }
+      final key = kv.substring(0, index).trim();
+      var val = kv.substring(index + 1).trim();
+      if (key.isEmpty || val.isEmpty) {
+        continue;
+      }
+      if (val.length >= 2) {
+        final first = val[0];
+        final last = val[val.length - 1];
+        if ((first == '"' && last == '"') || (first == "'" && last == "'")) {
+          val = val.substring(1, val.length - 1).trim();
+        }
+      }
+      ordered.putIfAbsent(key, () => val);
+    }
+    return ordered.entries.map((e) => "${e.key}=${e.value}").join("; ");
+  }
+
+  /// 从输入中抽出 `dy_auth`：纯值、`dy_auth=xxx`、整条 Cookie 都支持
   static String parseAuth(String input) {
     var value = input.trim();
     if (value.isEmpty) {
@@ -46,36 +126,54 @@ class DouyuAccountService extends GetxService {
     final match = RegExp(r'(?:^|[;\s])dy_auth=([^;\s]+)').firstMatch(value);
     if (match != null) {
       value = match.group(1)!;
+    } else if (value.contains("=")) {
+      // 是整条 Cookie 但没有 dy_auth：交给 cookie 侧判断，别把整串当票据
+      return "";
     }
-    // 纯值场景：去掉包裹引号与结尾分号
-    if (value.length >= 2) {
-      final first = value[0];
-      final last = value[value.length - 1];
-      if ((first == '"' && last == '"') || (first == "'" && last == "'")) {
-        value = value.substring(1, value.length - 1).trim();
-      }
-    }
-    while (value.endsWith(";")) {
-      value = value.substring(0, value.length - 1).trim();
-    }
-    return value;
+    return _normalizeAuthValue(value);
   }
 
-  /// 把票据注入 core 的斗鱼站点，所有取流请求都会自动带上
+  static String _normalizeAuthValue(String value) {
+    var v = value.trim();
+    if (v.length >= 2) {
+      final first = v[0];
+      final last = v[v.length - 1];
+      if ((first == '"' && last == '"') || (first == "'" && last == "'")) {
+        v = v.substring(1, v.length - 1).trim();
+      }
+    }
+    while (v.endsWith(";")) {
+      v = v.substring(0, v.length - 1).trim();
+    }
+    return v;
+  }
+
+  /// 把整条 Cookie 与 dy_auth 注入 core 的斗鱼站点，所有取流请求都会带上
   void applyToSite() {
     final site = Sites.allSites[Constant.kDouyu]?.liveSite;
     if (site is DouyuSite) {
+      site.cookie = cookie;
       site.dyAuth = auth;
     }
   }
 
-  /// 保存票据（内部会先解析、再持久化、再注入）
+  /// 保存登录信息（内部会先解析、再持久化、再注入）
   void setAuth(String input, {bool markInvalid = false}) {
-    final value = parseAuth(input);
-    auth = value;
+    final parsedCookie = parseCookie(input);
+    var parsedAuth = parseAuth(input);
+    if (parsedAuth.isEmpty) {
+      parsedAuth = cookieValue(parsedCookie, "dy_auth");
+    }
+    if (parsedCookie.isEmpty && parsedAuth.isEmpty) {
+      return;
+    }
+    cookie = parsedCookie.isNotEmpty ? parsedCookie : "dy_auth=$parsedAuth";
+    auth = parsedAuth;
     LocalStorageService.instance
-        .setValue(LocalStorageService.kDouyuAuth, value);
-    hasAuth.value = value.isNotEmpty;
+        .setValue(LocalStorageService.kDouyuCookie, cookie);
+    LocalStorageService.instance
+        .setValue(LocalStorageService.kDouyuAuth, auth);
+    hasAuth.value = cookie.isNotEmpty || auth.isNotEmpty;
     authInvalid.value = markInvalid;
     authOk.value = null;
     authCheckText.value = "";
@@ -83,7 +181,10 @@ class DouyuAccountService extends GetxService {
   }
 
   void clearAuth() {
+    cookie = "";
     auth = "";
+    LocalStorageService.instance
+        .setValue(LocalStorageService.kDouyuCookie, "");
     LocalStorageService.instance
         .setValue(LocalStorageService.kDouyuAuth, "");
     hasAuth.value = false;
@@ -93,7 +194,7 @@ class DouyuAccountService extends GetxService {
     applyToSite();
   }
 
-  /// 取流时发现票据没生效，打上标记（只在有票据时才有意义）
+  /// 取流时发现票据没生效，打上标记（只在有登录信息时才有意义）
   void markInvalid() {
     if (hasAuth.value) {
       authInvalid.value = true;
@@ -114,19 +215,23 @@ class DouyuAccountService extends GetxService {
       return detail;
     }
     if (authInvalid.value) {
-      return "授权已失效，建议重新登录";
+      return "登录态无效，建议重新登录";
     }
-    return "已填写授权（dy_auth）";
+    final uid = loginUid;
+    if (uid.isNotEmpty) {
+      return "已登录（UID $uid），待实测档位";
+    }
+    return "只填写了 dy_auth，缺 acf_uid/acf_auth，原画大概率拿不到";
   }
 
-  /// 用一个在播房间验证票据：true 有效 / false 无效 / null 无法判断
+  /// 用一个在播房间验证登录态：true 有效 / false 无效 / null 无法判断
   ///
   /// 走 [DouyuSite.probeAuth]：签名由 core 自己取，请求带票据拿 `rate`，
   /// 拿到的是服务端**实际授予**的档位，而不是靠猜。结论会落到
   /// [authOk] / [authCheckText]，账号页直接显示，不再是「已填写（未验证）」。
   Future<bool?> verify({String? roomId}) async {
     final site = Sites.allSites[Constant.kDouyu]?.liveSite;
-    if (site is! DouyuSite || auth.isEmpty) {
+    if (site is! DouyuSite || !hasAuth.value) {
       authOk.value = null;
       authCheckText.value = "";
       return false;

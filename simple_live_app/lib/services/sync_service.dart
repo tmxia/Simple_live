@@ -458,10 +458,12 @@ class SyncService extends GetxService {
       Log.d('_syncDouyuAccountRequest: $body');
       var jsonBody = json.decode(body);
       // 兼容两种键名：auth（新）与 cookie（整段 Cookie 也能解析出 dy_auth）
-      var auth = (jsonBody['auth'] ?? jsonBody['cookie'] ?? "").toString();
-      var value = DouyuAccountService.parseAuth(auth);
+      var raw = (jsonBody['auth'] ?? jsonBody['cookie'] ?? "").toString();
+      // 整条登录 Cookie（acf_uid/acf_auth/dy_auth）优先原样保存，
+      // 只剩 dy_auth 时也接受，但服务端多半仍按未登录处理
+      var value = DouyuAccountService.parseCookie(raw);
       if (value.isEmpty) {
-        return toJsonResponse({'status': false, 'message': '未识别到 dy_auth'});
+        return toJsonResponse({'status': false, 'message': '未识别到登录 Cookie'});
       }
       DouyuAccountService.instance.setAuth(value);
       SmartDialog.showToast('已同步斗鱼账号');
