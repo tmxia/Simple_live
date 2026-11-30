@@ -479,8 +479,8 @@ class DouyuSite implements LiveSite {
   /// `detail.data`，忘传就退化成无签名请求，服务端直接报错 → 永远 null，
   /// 登录态判断等于没做。现在签名在内部自己取。
   Future<DouyuAuthProbe> probeAuth(String roomId, {String args = ""}) async {
-    if (_normalizeAuthValue(dyAuth).isEmpty) {
-      return const DouyuAuthProbe(ok: false, message: "未填写 dy_auth");
+    if (!hasLoginCookie) {
+      return const DouyuAuthProbe(ok: false, message: "未填写登录 Cookie");
     }
     final signed = await _probeArgs(roomId, args);
     if (signed == null) {
@@ -514,6 +514,14 @@ class DouyuSite implements LiveSite {
     return "只带了 dy_auth，缺 acf_uid/acf_auth，服务端按未登录处理：仅「$servedName」";
   }
 
+  /// 「拿到的档位低于原画」时的主语：登录态齐全就报 UID，否则点名缺哪组凭证
+  String get _loginSubject {
+    if (loginUid.isNotEmpty && _cookieValue("acf_auth").isNotEmpty) {
+      return "已登录（UID $loginUid）";
+    }
+    return "缺 acf_uid/acf_auth，服务端按未登录处理";
+  }
+
   /// 带对照组地判断票据是否生效：同一房间、同一份签名，分别带票与不带票各取一次
   ///
   /// 为什么要对照：有些房间的「原画」本来就不需要登录（实测 475252 匿名也回
@@ -521,8 +529,8 @@ class DouyuSite implements LiveSite {
   /// 的档位，带票才拿到，才说明票据真的起作用；两次一样就说明这个房间区分不了，
   /// 返回 null 交给调用方换房间。
   Future<DouyuAuthProbe> probeAuthContrast(String roomId) async {
-    if (_normalizeAuthValue(dyAuth).isEmpty) {
-      return const DouyuAuthProbe(ok: false, message: "未填写 dy_auth");
+    if (!hasLoginCookie) {
+      return const DouyuAuthProbe(ok: false, message: "未填写登录 Cookie");
     }
     final signed = await _probeArgs(roomId, "");
     if (signed == null) {
@@ -549,7 +557,7 @@ class DouyuSite implements LiveSite {
       return DouyuAuthProbe(
         ok: false,
         servedRate: withTicket.rate,
-        message: "未生效：被压到「${withTicket.name}」",
+        message: _servedLowerMessage(withTicket.name),
       );
     }
     if (anonRate == withTicket.rate) {
@@ -557,13 +565,13 @@ class DouyuSite implements LiveSite {
         return DouyuAuthProbe(
           ok: null,
           servedRate: 0,
-          message: "该房间匿名也给原画，无法判断票据是否生效",
+          message: "登录态已就绪：该房间匿名也给原画，画质区分不出登录态",
         );
       }
       return DouyuAuthProbe(
         ok: false,
         servedRate: withTicket.rate,
-        message: "未生效：与匿名一致，仅「${withTicket.name}」",
+        message: "$_loginSubject，该房间只给「${withTicket.name}」",
       );
     }
     if (withTicket.rate == 0) {
@@ -576,7 +584,7 @@ class DouyuSite implements LiveSite {
     return DouyuAuthProbe(
       ok: false,
       servedRate: withTicket.rate,
-      message: "未生效：带票只给「${withTicket.name}」，匿名「${anonymous.name}」",
+      message: "$_loginSubject，带票只给「${withTicket.name}」，匿名「${anonymous.name}」",
     );
   }
 

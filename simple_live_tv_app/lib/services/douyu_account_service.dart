@@ -210,7 +210,7 @@ class DouyuAccountService extends GetxService {
     }
     final uid = loginUid;
     if (uid.isNotEmpty) {
-      return "已登录（UID $uid），待实测档位";
+      return "已登录（UID $uid）";
     }
     return "只填写了 dy_auth，缺 acf_uid/acf_auth，原画大概率拿不到";
   }
