@@ -109,6 +109,10 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     // 画面花屏分级处理：只认视频解码持续出错（不认 duplicated MOOV）
     _pictureLogSubscription = player.stream.log.listen(_onPlayerLog);
 
+    // 解码器降级要重开当前流才生效（改 hwdec 只影响下一个解码器），
+    // 把本页的重开入口交给播放器，零拷贝没生效/解码失败时由它回调
+    reopenStream = setPlayer;
+
     super.onInit();
   }
 
@@ -566,6 +570,13 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
         Log.d("画面花屏：换到线路${next + 1}");
         changePlayLine(next);
       case PictureFix.software:
+        if (AppSettingsController.instance.playerCompatMode.value) {
+          // 兼容模式是 vo=mediacodec_embed，只认非 copy 的 mediacodec，
+          // 这里写 hwdec=no 只会把画面写成黑的；软件解码只能退出兼容模式再用
+          Log.w("兼容模式下不切软件解码（embed 通道只认 mediacodec）");
+          SmartDialog.showToast("兼容模式不支持软解，画面仍异常请先关闭兼容模式");
+          return;
+        }
         _softwareDecoded = true;
         softwareDecodeForced = true;
         SmartDialog.showToast("画面持续花屏，已改用软件解码");

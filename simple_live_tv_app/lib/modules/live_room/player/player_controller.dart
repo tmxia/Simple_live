@@ -61,15 +61,29 @@ mixin PlayerMixin {
     }
   }
 
-  /// 当前写入 mpv 的解码器，失败降级时要按它决定退到哪一档
+  /// 写进 mpv 的解码器。真正的生效值靠 hwdec-current 读回核对：
+  /// mpv 起不来会自己静默回退，写进去的字符串不等于实际在跑的那个
   String _currentHwdec = "";
 
   /// 花屏/解码失败自动切软解后置位：之后每次重开都按软解走，
   /// 否则按流类型补参数时会把 hwdec 又写回硬解
   bool softwareDecodeForced = false;
 
-  /// 零拷贝解码在这台电视上失败过一次就不再试，避免每次重开都踩同一个坑
+  /// 零拷贝在这台电视上没生效/失败过就不再试，避免每次开流都白试一遍
   bool _zeroCopyDisabled = false;
+
+  /// 解码器生效校验计时器（开流 2.5 秒后读一次 hwdec-current）
+  Timer? _hwdecCheckTimer;
+
+  /// 改 hwdec 只对「下一个」解码器生效，要真降级必须把当前流重开一遍。
+  /// 页面在 onInit 里把自己的重开入口注册进来（同一个 controller，不绕圈）
+  Future<void> Function()? reopenStream;
+
+  /// 兼容模式 = vo=mediacodec_embed：解码器解出的帧直接贴到 SurfaceView，
+  /// 整条 vo_gpu 渲染管线被绕开。它只认非 copy 的 mediacodec，
+  /// 写 mediacodec-copy / no 都是黑屏，所以这条通道上没有「降级」这一说
+  bool get _embedSurface =>
+      AppSettingsController.instance.playerCompatMode.value;
 
   /// 按直播流类型补参数（打开新地址前调用）：HLS 先攒缓冲再播，FLV 直接开播
   Future<void> applyStreamTuning(List<String> urls, {bool vod = false}) async {
@@ -88,18 +102,27 @@ mixin PlayerMixin {
     }
   }
 
-  /// 解码器按流类型分开选，别让 mpv 的 auto-safe 自己决定：
-  /// · 回放的 HLS（虎牙回看 m3u8 等）走 mediacodec 零拷贝：帧留在 Surface/GPU 侧，
-  ///   1080P 每帧少一次整帧回拷；auto-safe 在 Android 上会解析成 mediacodec-copy，
-  ///   正是 1080P HLS 在低配 TV 上掉帧卡顿的来源（移动端 SoC 强，感觉不出来）。
-  /// · 直播 HLS / FLV 连续流保持 mediacodec-copy：现网验证过最稳，不在此改动。
-  /// · 兼容模式自带 vo=mediacodec_embed + hwdec=mediacodec，这里不再覆盖。
+  /// 按「VO 通道 + 流类型」选解码器，写完还要读回校验（见 _armHwdecCheck）。
+  ///
+  /// mpv 的三档解码，别把 copy 当成软解：
+  /// · hwdec=no —— 软解。ffmpeg 在 CPU 解码，YUV 帧在内存里。
+  /// · hwdec=mediacodec-copy —— 硬解 + 回拷。MediaCodec 解出的 YUV 拷回内存，
+  ///   再由 vo_gpu 上传成纹理；兼容一切 VO/滤镜/截图，代价是每帧一次整帧回拷。
+  /// · hwdec=mediacodec —— 硬解 + 零拷贝。帧留在 Surface，靠 EGL 互操作
+  ///   （eglGetNativeClientBufferANDROID → EGLImage → GL 纹理）直接成纹理，
+  ///   要求 vo=gpu + gpu-context=android，或者 vo=mediacodec_embed。
+  /// 所以「不带 copy」不是软解，它是最省一次回拷的硬解；但零拷贝的互操作要在
+  /// 这台电视的 EGL 上初始化，起不来时 mpv 会按 baseOptions 里的
+  /// hwdec-software-fallback=1 静默退回软解继续播 —— 那才是「设了 mediacodec
+  /// 却在软解」的来源，也正是 1080P HLS 在部分电视上卡的原因。不读回就无法区分。
   Future<void> _applyHwdec(
     NativePlayer pp, {
     required bool hls,
     required bool vod,
   }) async {
-    if (AppSettingsController.instance.playerCompatMode.value) {
+    _hwdecCheckTimer?.cancel();
+    if (_embedSurface) {
+      // 这一路不覆盖也不降级：mediacodec_embed 只认 mediacodec（非 copy）
       _currentHwdec = "mediacodec";
       return;
     }
@@ -118,22 +141,92 @@ mixin PlayerMixin {
     await pp.setProperty("hwdec", target);
     _currentHwdec = target;
     Log.d("解码器：$target（${hls ? "HLS" : "连续流"}${vod ? "/回放" : "/直播"}）");
+    if (target == "mediacodec") {
+      _armHwdecCheck(pp);
+    }
   }
 
-  /// 零拷贝失败（部分电视的 MediaCodec 不接受 iostream 直出）时退回 copy，
-  /// 之后的每一次重开都记住这个结果
-  void _fallbackHwdecOnCodecError() {
-    if (_currentHwdec == "mediacodec") {
-      _zeroCopyDisabled = true;
-      _currentHwdec = "mediacodec-copy";
-      (player.platform as NativePlayer).setProperty("hwdec", "mediacodec-copy");
-      Log.w("零拷贝解码失败，已退回 mediacodec-copy");
+  /// 零拷贝到底有没有真的在跑：开流 3 秒后读 mpv 的 hwdec-current。
+  /// 只有读到 no（mpv 明确退回软解）才降级；读到别的值多半是上一路解码器
+  /// 还没换下来（比如刚从直播 copy 切到回放），再给 3 秒看一眼，不做判断
+  void _armHwdecCheck(NativePlayer pp) {
+    _hwdecCheckTimer = Timer(const Duration(seconds: 3), () async {
+      if (_embedSurface || _currentHwdec != "mediacodec") {
+        return;
+      }
+      final actual = await _probeHwdec(pp);
+      if (actual == null) {
+        return;
+      }
+      if (actual == "mediacodec") {
+        Log.d("零拷贝解码已生效（hwdec-current=mediacodec）");
+        return;
+      }
+      if (actual != "no") {
+        _hwdecCheckTimer = Timer(const Duration(seconds: 3), () async {
+          if (_embedSurface || _currentHwdec != "mediacodec") {
+            return;
+          }
+          final again = await _probeHwdec(pp);
+          if (again == null) {
+            return;
+          }
+          if (again == "mediacodec") {
+            Log.d("零拷贝解码已生效（hwdec-current=mediacodec）");
+          } else if (again == "no") {
+            _degradeZeroCopy(again);
+          }
+        });
+        return;
+      }
+      _degradeZeroCopy(actual);
+    });
+  }
+
+  /// 读 mpv 实际在用的解码器；拿不到（还没解出第一帧）返回 null
+  Future<String?> _probeHwdec(NativePlayer pp) async {
+    try {
+      final value = (await pp.getProperty("hwdec-current")).trim();
+      return value.isEmpty ? null : value;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// 零拷贝没生效：退回 copy 并且必须重开当前流（改属性只影响下一个解码器）
+  void _degradeZeroCopy(String actual) {
+    if (_embedSurface) {
       return;
     }
-    // 连 copy 都起不来就固定软解，别在每次重开时反复试硬解
-    softwareDecodeForced = true;
-    _currentHwdec = "no";
-    (player.platform as NativePlayer).setProperty("hwdec", "no");
+    _zeroCopyDisabled = true;
+    _currentHwdec = "mediacodec-copy";
+    Log.w("零拷贝没生效（hwdec-current=$actual），退回 mediacodec-copy 并重开");
+    (player.platform as NativePlayer)
+        .setProperty("hwdec", "mediacodec-copy")
+        .then((_) => reopenStream?.call());
+  }
+
+  /// 解码器打不开（有些电视的 MediaCodec 不接受这条通道）时的降级：
+  /// 零拷贝 → copy → 软解，每次改属性都要重开当前流才生效
+  void _fallbackHwdecOnCodecError() {
+    if (_embedSurface) {
+      // 兼容模式下没有合法降级（embed 只认 mediacodec），只能提示关掉它
+      Log.w("兼容模式下解码失败：这台机型可能不支持直贴 Surface，建议关闭兼容模式");
+      return;
+    }
+    final next = _currentHwdec == "mediacodec" ? "mediacodec-copy" : "no";
+    if (next == "mediacodec-copy") {
+      _zeroCopyDisabled = true;
+    } else {
+      // 连 copy 都起不来就固定软解，别在每次重开时反复试硬解
+      softwareDecodeForced = true;
+    }
+    _hwdecCheckTimer?.cancel();
+    _currentHwdec = next;
+    (player.platform as NativePlayer)
+        .setProperty("hwdec", next)
+        .then((_) => reopenStream?.call());
+    Log.w("解码失败，已降级为 $next 并重开");
   }
 
   /// 打开一路流前的固定顺序：先建参数，再按流类型补参数。

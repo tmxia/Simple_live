@@ -796,6 +796,13 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
         Log.d("画面花屏：换到线路${next + 1}");
         changePlayLine(next);
       case PictureFix.software:
+        if (AppSettingsController.instance.playerCompatMode.value) {
+          // 兼容模式是 vo=mediacodec_embed，只认非 copy 的 mediacodec，
+          // 写 hwdec=no 只会黑屏；软解只能退出兼容模式后再用
+          Log.w("兼容模式下不切软件解码（embed 通道只认 mediacodec）");
+          SmartDialog.showToast("兼容模式不支持软解，画面仍异常请先关闭兼容模式");
+          return;
+        }
         _softwareDecoded = true;
         SmartDialog.showToast("画面持续花屏，已改用软件解码");
         try {

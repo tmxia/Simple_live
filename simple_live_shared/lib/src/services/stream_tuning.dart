@@ -1,10 +1,13 @@
 /// 直播播放器的 mpv 参数表（App / TV 共用）。
 ///
 /// 这些参数是当初为直播流（FLV 连续流 / HLS 分段）掉帧、起播慢、切线路爆音
-/// 一项项调出来的，两端各抄一份的时候已经开始走样：TV 缺过
-/// `mediacodec-surface-iostream` 与 back-bytes 上限，移动端缺过 `audio-buffer`。
-/// 现在只在这里维护一份，两端按同一张表写入自己的 mpv 实例（shared 不依赖
-/// media_kit，只产出纯数据）。
+/// 一项项调出来的，两端各抄一份的时候已经开始走样：TV 缺过 back-bytes 上限
+/// 与探测大小，移动端缺过 `audio-buffer`。现在只在这里维护一份，两端按同一张表
+/// 写入自己的 mpv 实例（shared 不依赖 media_kit，只产出纯数据）。
+///
+/// 这里**只写真实存在**的 mpv 选项：本项目 Android 端跑的是 media_kit 的
+/// libmpv v1.1.7（mpv v0.36.0-549），表里塞一个该版本没有的选项时不会报错、
+/// 每次都白写一遍，还会让人误以为某个行为是它带来的。
 class StreamTuning {
   StreamTuning._();
 
@@ -47,6 +50,9 @@ class StreamTuning {
       'audio-buffer': '0.5',
       // 音频流结束/切换时不关设备、改灌静音：切线路、切清晰度不会有重开的爆音与停顿
       'audio-stream-silence': 'yes',
+      // 硬解起不来时让 mpv 静默用软解继续播（宁可软解也别黑屏）。
+      // 代价是「以为在硬解、其实在软解」，只能靠 hwdec-current 读回才能发现，
+      // 播放器里就在这条上做零拷贝校验
       'hwdec-software-fallback': '1',
       'framedrop': 'decoder+vo',
       'demuxer-lavf-probesize': '2097152',
@@ -54,8 +60,6 @@ class StreamTuning {
       // 缓存只放内存：默认写临时文件且只增不减，挂得越久占得越多
       'cache-on-disk': 'no',
       'demuxer-lavf-o': protocolWhitelist,
-      // mediacodec 直接输出到 Surface，少一次 GPU 纹理拷贝，低端设备更稳
-      if (android) 'mediacodec-surface-iostream': 'yes',
       if (lowEnd) 'vd-lavc-threads': '2',
     };
   }
