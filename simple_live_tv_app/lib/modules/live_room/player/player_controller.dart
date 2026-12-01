@@ -61,8 +61,18 @@ mixin PlayerMixin {
     }
   }
 
+  /// 当前写入 mpv 的解码器，失败降级时要按它决定退到哪一档
+  String _currentHwdec = "";
+
+  /// 花屏/解码失败自动切软解后置位：之后每次重开都按软解走，
+  /// 否则按流类型补参数时会把 hwdec 又写回硬解
+  bool softwareDecodeForced = false;
+
+  /// 零拷贝解码在这台电视上失败过一次就不再试，避免每次重开都踩同一个坑
+  bool _zeroCopyDisabled = false;
+
   /// 按直播流类型补参数（打开新地址前调用）：HLS 先攒缓冲再播，FLV 直接开播
-  Future<void> applyStreamTuning(List<String> urls) async {
+  Future<void> applyStreamTuning(List<String> urls, {bool vod = false}) async {
     try {
       if (player.platform is! NativePlayer) {
         return;
@@ -72,16 +82,65 @@ mixin PlayerMixin {
       for (var e in StreamTuning.streamOptions(hls: hls).entries) {
         await pp.setProperty(e.key, e.value);
       }
+      await _applyHwdec(pp, hls: hls, vod: vod);
     } catch (e) {
       Log.logPrint("applyStreamTuning: $e");
     }
   }
 
-  /// 打开一路直播流前的固定顺序：先建参数，再按流类型补参数。
+  /// 解码器按流类型分开选，别让 mpv 的 auto-safe 自己决定：
+  /// · 回放的 HLS（虎牙回看 m3u8 等）走 mediacodec 零拷贝：帧留在 Surface/GPU 侧，
+  ///   1080P 每帧少一次整帧回拷；auto-safe 在 Android 上会解析成 mediacodec-copy，
+  ///   正是 1080P HLS 在低配 TV 上掉帧卡顿的来源（移动端 SoC 强，感觉不出来）。
+  /// · 直播 HLS / FLV 连续流保持 mediacodec-copy：现网验证过最稳，不在此改动。
+  /// · 兼容模式自带 vo=mediacodec_embed + hwdec=mediacodec，这里不再覆盖。
+  Future<void> _applyHwdec(
+    NativePlayer pp, {
+    required bool hls,
+    required bool vod,
+  }) async {
+    if (AppSettingsController.instance.playerCompatMode.value) {
+      _currentHwdec = "mediacodec";
+      return;
+    }
+    String target;
+    if (softwareDecodeForced) {
+      target = "no";
+    } else if (!AppSettingsController.instance.hardwareDecode.value) {
+      target = "no";
+    } else if (!Platform.isAndroid) {
+      target = "auto-safe";
+    } else if (hls && vod && !_zeroCopyDisabled) {
+      target = "mediacodec";
+    } else {
+      target = "mediacodec-copy";
+    }
+    await pp.setProperty("hwdec", target);
+    _currentHwdec = target;
+    Log.d("解码器：$target（${hls ? "HLS" : "连续流"}${vod ? "/回放" : "/直播"}）");
+  }
+
+  /// 零拷贝失败（部分电视的 MediaCodec 不接受 iostream 直出）时退回 copy，
+  /// 之后的每一次重开都记住这个结果
+  void _fallbackHwdecOnCodecError() {
+    if (_currentHwdec == "mediacodec") {
+      _zeroCopyDisabled = true;
+      _currentHwdec = "mediacodec-copy";
+      (player.platform as NativePlayer).setProperty("hwdec", "mediacodec-copy");
+      Log.w("零拷贝解码失败，已退回 mediacodec-copy");
+      return;
+    }
+    // 连 copy 都起不来就固定软解，别在每次重开时反复试硬解
+    softwareDecodeForced = true;
+    _currentHwdec = "no";
+    (player.platform as NativePlayer).setProperty("hwdec", "no");
+  }
+
+  /// 打开一路流前的固定顺序：先建参数，再按流类型补参数。
   /// 两端入口都走这里，避免哪天顺序被改反（反了 HLS 首播会先出一帧再卡住）
-  Future<void> prepareStream(List<String> urls) async {
+  Future<void> prepareStream(List<String> urls, {bool vod = false}) async {
     await initializePlayer();
-    await applyStreamTuning(urls);
+    await applyStreamTuning(urls, vod: vod);
   }
 
   /// 视频控制器
@@ -303,8 +362,7 @@ class PlayerController extends BaseController
   void initStream() {
     _errorSubscription = player.stream.error.listen((event) {
       if (event.contains('Could not open codec') || event.contains('Failed to open')) {
-        
-        (player.platform as NativePlayer).setProperty('hwdec', 'no');
+        _fallbackHwdecOnCodecError();
       }
       
       if (event.contains('Could not open/initialize audio device') ||

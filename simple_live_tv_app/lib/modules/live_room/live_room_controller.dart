@@ -363,6 +363,7 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     _resetStallState();
     _pictureStep = 0;
     _softwareDecoded = false;
+    softwareDecodeForced = false;
     setPlayer();
   }
 
@@ -474,7 +475,8 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     var url = playUrls[currentLineIndex];
     url = await _maybeRelay(url);
 
-    await prepareStream([url]);
+    // 回放的 HLS 与直播分开选解码器（回放走零拷贝，见 applyStreamTuning）
+    await prepareStream([url], vod: isVod.value);
     _pictureGuard.opened();
 
     await player.open(
@@ -565,6 +567,7 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
         changePlayLine(next);
       case PictureFix.software:
         _softwareDecoded = true;
+        softwareDecodeForced = true;
         SmartDialog.showToast("画面持续花屏，已改用软件解码");
         try {
           if (player.platform is NativePlayer) {
