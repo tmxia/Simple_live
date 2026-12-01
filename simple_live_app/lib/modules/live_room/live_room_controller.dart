@@ -561,7 +561,20 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
   }
 
   
-  void playReplayItem(LivePlayQuality quality) {
+  void playReplayItem(LivePlayQuality quality, {List<LivePlayQuality>? playlist}) {
+    // 回放同样有多档（虎牙 1080P/720P/360P…）：整张档位表留在 qualites 里，
+    // 「切换清晰度」才能在回放中生效；切档时传进来的 quality 本就来自 qualites，
+    // 这时候再 clear 会把列表压成一条，等于又变回只能看一档。
+    if (playlist != null && playlist.isNotEmpty) {
+      qualites.assignAll(playlist);
+    } else if (isVod.value && qualites.contains(quality)) {
+      // 保留已有档位表
+    } else {
+      qualites.clear();
+      qualites.add(quality);
+    }
+    final idx = qualites.indexOf(quality);
+    currentQuality = idx >= 0 ? idx : 0;
     isVod.value = true;
 
     var qData = quality.data;

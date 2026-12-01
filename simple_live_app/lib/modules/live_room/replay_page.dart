@@ -75,9 +75,10 @@ class _ReplayPageState extends State<ReplayPage> {
       
       if (qualities.isNotEmpty) {
         var url = qualities.first.data["url"].toString();
-        Log.logPrint("[回放] 获取到播放地址，返回直播间: $url");
+        Log.logPrint("[回放] 获取到播放地址（${qualities.length} 档），返回直播间: $url");
         
-        Navigator.of(context).pop(qualities.first);
+        // 返回整张档位表，直播间才能在回放中切清晰度
+        Navigator.of(context).pop(qualities);
       } else {
         _showMsg("未获取到播放地址");
       }

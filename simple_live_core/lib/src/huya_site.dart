@@ -720,7 +720,45 @@ class HuyaSite implements LiveSite {
       var data = res["data"];
       if (data == null) return [];
 
-      // 核心修复：万能递归查找流列表
+      // 首选 definitions：虎牙回放的真实档位表在这里，每档自带独立地址与码率，
+      // 例如 1080P(definition=4000) / 720P(1300) / 360P(350)，字段是
+      // defName / definition / width / height / url / m3u8（没有 sDisplayName、iBitRate）。
+      // 旧解析按 sDisplayName/iBitRate 取名，三条全回落成「原画/0」，TV 上等于只有一档。
+      var videoInfo = data["moment"] is Map ? (data["moment"] as Map)["videoInfo"] : null;
+      if (videoInfo is Map && videoInfo["definitions"] is List) {
+        var items = videoInfo["definitions"] as List;
+        List<LivePlayQuality> defQualities = [];
+        for (var item in items) {
+          if (item is! Map) continue;
+          var m3u8 = item["m3u8"]?.toString() ?? "";
+          var url = m3u8.isNotEmpty ? m3u8 : (item["url"]?.toString() ?? "");
+          if (url.isEmpty) continue;
+          var definition = int.tryParse(item["definition"]?.toString() ?? "") ?? 0;
+          var height = int.tryParse(item["height"]?.toString() ?? "") ?? 0;
+          var name = item["defName"]?.toString() ?? "";
+          if (name.isEmpty) {
+            name = height > 0 ? "${height}P" : (definition > 0 ? "${definition}K" : "原画");
+          }
+          defQualities.add(LivePlayQuality(
+            quality: name,
+            sort: definition,
+            data: {
+              "url": url,
+              "bitRate": definition,
+              "height": height,
+              "width": int.tryParse(item["width"]?.toString() ?? "") ?? 0,
+            },
+          ));
+        }
+        if (defQualities.isNotEmpty) {
+          // 高→低，播放器默认取第一档，其余档位供播放页切换（TV 上按设备能力降档）
+          defQualities.sort((a, b) => b.sort.compareTo(a.sort));
+          CoreLog.d("[回放] 虎牙 definitions 档位=${defQualities.map((e) => "${e.quality}/${e.sort}").toList()}");
+          return defQualities;
+        }
+      }
+
+      // 兜底：老版本接口把流放在别的节点里，递归找一遍
       List? findStreamList(dynamic obj) {
         if (obj is Map) {
           for (var key in obj.keys) {
@@ -771,13 +809,22 @@ class HuyaSite implements LiveSite {
           if (!url.startsWith("http")) {
             url = "https://al.flv.huya.com/$url";
           }
+          var name = item["sDisplayName"]?.toString() ??
+              item["defName"]?.toString() ??
+              item["name"]?.toString() ??
+              "原画";
+          // 同名档位不重复塞进列表，避免 TV 上出现多条一模一样的清晰度
+          if (qualities.any((e) => e.quality == name)) continue;
+          var bitRate = item["iBitRate"] ?? item["definition"] ?? item["bitRate"] ?? 0;
           qualities.add(LivePlayQuality(
-            quality: item["sDisplayName"]?.toString() ?? item["name"]?.toString() ?? "原画",
-            data: {"url": url, "bitRate": item["iBitRate"] ?? item["bitRate"] ?? 0},
+            quality: name,
+            sort: bitRate is num ? bitRate.toInt() : 0,
+            data: {"url": url, "bitRate": bitRate},
           ));
         }
       }
       
+      qualities.sort((a, b) => b.sort.compareTo(a.sort));
       CoreLog.d("[回放] 虎牙解析成功 | 共 ${qualities.length} 个清晰度");
       return qualities;
     } catch (e, stack) {

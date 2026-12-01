@@ -897,7 +897,9 @@ class LiveRoomPage extends GetView<LiveRoomController> {
                             Log.logPrint("[回放] 接收到完整回放数据，准备播放");
                             controller.isVod.value = true;
                             
-                            if (result is LivePlayQuality) {
+                            if (result is List<LivePlayQuality> && result.isNotEmpty) {
+                              controller.playReplayItem(result.first, playlist: result);
+                            } else if (result is LivePlayQuality) {
                               controller.playReplayItem(result);
                             } else if (result is String) {
                               controller.player.open(Media(result));

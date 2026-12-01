@@ -396,7 +396,9 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
       var qualities = await site.liveSite.getReplayQualities(videoId: item.id);
       SmartDialog.dismiss(status: SmartStatus.loading);
       if (qualities.isNotEmpty) {
-        playReplayItem(qualities.first);
+        // 回放同样有多档（虎牙 1080P/720P/360P…），整张档位表一起交给播放页，
+        // TV 上遇到高码率播不顺时可以直接切低档
+        playReplayItem(qualities.first, playlist: qualities);
       } else {
         SmartDialog.showToast("无法获取地址");
       }
@@ -406,10 +408,18 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     }
   }
 
-  void playReplayItem(LivePlayQuality quality) {
-    qualites.clear();
-    qualites.add(quality);
-    currentQuality = 0;
+  void playReplayItem(LivePlayQuality quality, {List<LivePlayQuality>? playlist}) {
+    if (playlist != null && playlist.isNotEmpty) {
+      qualites.assignAll(playlist);
+    } else if (isVod.value && qualites.contains(quality)) {
+      // 回放切档走的就是这条路：quality 本来就来自 qualites，不能再 clear，
+      // 否则档位表被压成一条，用户就只剩当前这一档可看
+    } else {
+      qualites.clear();
+      qualites.add(quality);
+    }
+    final idx = qualites.indexOf(quality);
+    currentQuality = idx >= 0 ? idx : 0;
     isVod.value = true;
     
     var qData = quality.data;
