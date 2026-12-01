@@ -9,6 +9,7 @@ import 'package:simple_live_app/services/bilibili_account_service.dart';
 import 'package:simple_live_app/services/douyu_account_service.dart';
 import 'package:simple_live_app/services/douyin_account_service.dart';
 import 'package:simple_live_app/services/huya_account_service.dart';
+import 'package:simple_live_shared/simple_live_shared.dart';
 
 class AccountController extends GetxController {
   void bilibiliTap() async {
@@ -262,7 +263,7 @@ class AccountController extends GetxController {
     if (input == null || input.trim().isEmpty) {
       return;
     }
-    final value = DouyuAccountService.parseCookie(input);
+    final value = DouyuAccountBase.parseCookie(input);
     if (value.isEmpty) {
       SmartDialog.showToast("未识别到登录 Cookie，请检查输入内容");
       return;

@@ -408,11 +408,11 @@ class RemoteSyncWebDAVController extends GetxController {
             } catch (_) {
               LocalStorageService.instance.setValue(
                 LocalStorageService.kDouyuCookie,
-                DouyuAccountService.parseCookie(raw),
+                DouyuAccountBase.parseCookie(raw),
               );
               LocalStorageService.instance.setValue(
                 LocalStorageService.kDouyuAuth,
-                DouyuAccountService.parseAuth(raw),
+                DouyuAccountBase.parseAuth(raw),
               );
             }
           }

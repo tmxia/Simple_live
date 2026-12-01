@@ -112,7 +112,7 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
   int _roomToken = 0;
 
   /// 斗鱼档位补拉定时器：转码档位是后来才开的，进房只拿到一档时定时再拉
-  Timer? _douyuQualityTimer;
+  LatentQualityWatcher? _qualityWatcher;
 
   Error? error;
 
@@ -392,7 +392,7 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
         return;
       }
       qualites.value = playQualites;
-      _watchDouyuQualites();
+      _watchLatentQualites();
 
       
       var lastQualityName = PlayerMemory.instance.lastQuality(site.id);
@@ -435,49 +435,34 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     }
   }
 
-  /// 斗鱼的转码档位是**后来才开**的：刚开播/人少时只回「原画」，过一阵才有
-  /// 蓝光/超清/高清（实测同一房间 40 分钟内从 2 档变 4 档）。进房只拿到一档时
-  /// 定时再拉几次，出现新档位就补进列表（只追加，不动当前选择和播放）。
-  /// 其它站点不触发。
-  void _watchDouyuQualites() {
-    _douyuQualityTimer?.cancel();
-    if (site.id != Constant.kDouyu) {
+  /// 站点「档位会迟到」时的补拉：能力来自 core 的 LatentQualitySite，
+  /// 间隔与次数由站点自己给（斗鱼 15 秒 × 4 次），这里只负责把新档位合进状态。
+  void _watchLatentQualites() {
+    _qualityWatcher?.stop();
+    final liveSite = site.liveSite;
+    if (liveSite is! LatentQualitySite) {
       return;
     }
     if (qualites.length > 1) {
       return;
     }
     final token = _roomToken;
-    var attempt = 0;
-    _douyuQualityTimer = Timer.periodic(const Duration(seconds: 15), (timer) async {
-      attempt++;
-      if (token != _roomToken || isClosed) {
-        timer.cancel();
-        return;
-      }
-      if (qualites.length > 1 || attempt > 4) {
-        timer.cancel();
-        return;
-      }
-      await tryRefreshDouyuQualites();
-      if (qualites.length > 1) {
-        timer.cancel();
-      }
-    });
+    _qualityWatcher = LatentQualityWatcher(site: liveSite);
+    _qualityWatcher!.start(
+      isComplete: () => token != _roomToken || isClosed || qualites.length > 1,
+      onTick: tryRefreshQualites,
+    );
   }
 
-  /// 主动再拉一次斗鱼档位并合并进现有列表；打开清晰度面板前也会调一次
-  Future<void> tryRefreshDouyuQualites() async {
-    if (site.id != Constant.kDouyu) {
-      return;
-    }
-    // 档位已经很全（>=3 档）就不用每次开面板都去多等一次请求
+  /// 主动再拉一次档位并合并进现有列表；打开清晰度面板前也会调一次
+  Future<void> tryRefreshQualites() async {
+    // 档位已经很全（>=3 档）就不用每次开面板都多等一次请求
     if (qualites.length > 2) {
       return;
     }
     final d = detail.value;
     final liveSite = site.liveSite;
-    if (d == null || liveSite is! DouyuSite) {
+    if (d == null || liveSite is! LatentQualitySite) {
       return;
     }
     final token = _roomToken;
@@ -486,7 +471,7 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
         : "";
     try {
       final fresh = await liveSite
-          .refreshPlayQualites(detail: d)
+          .refreshQualites(detail: d)
           .timeout(const Duration(seconds: 4));
       if (token != _roomToken || isClosed) {
         return;
@@ -499,7 +484,7 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
       if (idx >= 0) {
         currentQuality = idx;
       }
-      Log.d("斗鱼档位补全：${fresh.map((e) => e.quality).join(" / ")}");
+      Log.d("档位补全：${fresh.map((e) => e.quality).join(" / ")}");
     } catch (_) {
       // 补拉失败不影响正在播的流
     }
@@ -1289,8 +1274,9 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
 
   Future<void> showQualitySheet() async {
     // 斗鱼档位可能刚补开：开面板前先补拉一次，避免展示过期的单档
-    await tryRefreshDouyuQualites();
-    final douyuOnlyOne = site.id == Constant.kDouyu && qualites.length == 1;
+    await tryRefreshQualites();
+    final onlyOneQuality =
+        site.liveSite is LatentQualitySite && qualites.length == 1;
     Utils.showBottomSheet(
       title: "切换清晰度",
       child: RadioGroup(
@@ -1306,7 +1292,7 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
           }
         },
         child: ListView.builder(
-          itemCount: qualites.length + (douyuOnlyOne ? 1 : 0),
+          itemCount: qualites.length + (onlyOneQuality ? 1 : 0),
           itemBuilder: (_, i) {
             if (i >= qualites.length) {
               return const Padding(
@@ -1716,7 +1702,7 @@ ${error?.stackTrace}''');
     liveDanmaku.stop();
     danmakuController = null;
     _liveDurationTimer?.cancel();
-    _douyuQualityTimer?.cancel();
+    _qualityWatcher?.stop();
     _disposed = true;
     _cancelUrlRefresh();
     _bufferingSubscription?.cancel();

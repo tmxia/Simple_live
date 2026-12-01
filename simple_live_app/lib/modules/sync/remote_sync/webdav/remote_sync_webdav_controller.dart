@@ -400,7 +400,7 @@ class RemoteSyncWebDAVController extends GetxController {
           }
           if (accounts['douyu'] != null) {
             final raw = accounts['douyu'] as String;
-            final cookie = DouyuAccountService.parseCookie(raw);
+            final cookie = DouyuAccountBase.parseCookie(raw);
             try {
               Get.find<DouyuAccountService>().setAuth(raw);
             } catch (_) {
@@ -408,7 +408,7 @@ class RemoteSyncWebDAVController extends GetxController {
                   .setValue(LocalStorageService.kDouyuCookie, cookie);
               LocalStorageService.instance.setValue(
                 LocalStorageService.kDouyuAuth,
-                DouyuAccountService.parseAuth(raw),
+                DouyuAccountBase.parseAuth(raw),
               );
             }
           }

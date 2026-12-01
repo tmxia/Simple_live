@@ -11,6 +11,7 @@ import 'package:simple_live_tv_app/services/bilibili_account_service.dart';
 import 'package:simple_live_tv_app/services/douyu_account_service.dart';
 import 'package:simple_live_tv_app/services/douyin_account_service.dart';
 import 'package:simple_live_tv_app/services/huya_account_service.dart';
+import 'package:simple_live_shared/simple_live_shared.dart';
 import 'package:simple_live_tv_app/app/app_style.dart';
 import 'package:simple_live_tv_app/widgets/button/highlight_button.dart';
 
@@ -120,7 +121,7 @@ class SettingsController extends BaseController
     if (input == null || input.trim().isEmpty) {
       return;
     }
-    final value = DouyuAccountService.parseCookie(input);
+    final value = DouyuAccountBase.parseCookie(input);
     if (value.isEmpty) {
       SmartDialog.showToast("未识别到登录 Cookie，请检查输入内容");
       return;

@@ -8,7 +8,6 @@ import 'package:media_kit_video/media_kit_video.dart';
 import 'package:canvas_danmaku/canvas_danmaku.dart';
 import 'package:remixicon/remixicon.dart';
 import 'package:simple_live_app/app/app_style.dart';
-import 'package:simple_live_app/app/constant.dart';
 import 'package:simple_live_app/app/controller/app_settings_controller.dart';
 import 'package:simple_live_app/app/sites.dart';
 import 'package:simple_live_app/app/utils.dart';
@@ -733,15 +732,15 @@ void showQualitesInfo(LiveRoomController controller) async {
     return;
   }
   // 斗鱼的档位可能刚刚才补开：打开面板前先补拉一次，别让用户看到过期的单档
-  await controller.tryRefreshDouyuQualites();
-  final douyuOnlyOne = controller.site.id == Constant.kDouyu &&
+  await controller.tryRefreshQualites();
+  final onlyOneQuality = controller.site.liveSite is LatentQualitySite &&
       controller.qualites.length == 1;
   Utils.showRightDialog(
     title: "清晰度",
     useSystem: true,
     child: ListView.builder(
       padding: EdgeInsets.zero,
-      itemCount: controller.qualites.length + (douyuOnlyOne ? 1 : 0),
+      itemCount: controller.qualites.length + (onlyOneQuality ? 1 : 0),
       itemBuilder: (_, i) {
         if (i >= controller.qualites.length) {
           return const Padding(

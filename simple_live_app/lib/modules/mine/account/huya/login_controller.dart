@@ -155,7 +155,7 @@ class HuyaLoginController extends BaseController {
     checking.value = true;
     try {
       var cookieStr = await _collectCookie();
-      if (!HuyaAccountService.hasLoginCookie(cookieStr)) {
+      if (!HuyaAccountService.instance.hasLoginCookie(cookieStr)) {
         if (manual) {
           SmartDialog.showToast("尚未检测到登录，请先在页面内完成登录");
         }

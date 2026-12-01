@@ -461,7 +461,7 @@ class SyncService extends GetxService {
       var raw = (jsonBody['auth'] ?? jsonBody['cookie'] ?? "").toString();
       // 整条登录 Cookie（acf_uid/acf_auth/dy_auth）优先原样保存，
       // 只剩 dy_auth 时也接受，但服务端多半仍按未登录处理
-      var value = DouyuAccountService.parseCookie(raw);
+      var value = DouyuAccountBase.parseCookie(raw);
       if (value.isEmpty) {
         return toJsonResponse({'status': false, 'message': '未识别到登录 Cookie'});
       }
