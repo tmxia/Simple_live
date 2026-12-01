@@ -74,11 +74,19 @@ jobs:
       - name: 全面修复构建环境 & 代码语法
         run: bash "$GITHUB_WORKSPACE/.github/scripts/patch_android_build.sh" simple_live_app
 
+      - name: 缓存 media_kit 预编译库（libmpv jar）
+        uses: actions/cache@v4
+        with:
+          path: ~/.pub-cache/hosted/pub.dev/media_kit_libs_android_video-*/android/build
+          key: media-kit-libs-${{ runner.os }}-1.1.7
+          restore-keys: media-kit-libs-${{ runner.os }}-
+
       - name: 编译 App 端 Release APK
         working-directory: ./simple_live_app
         run: |
           flutter pub get
           bash "$GITHUB_WORKSPACE/.github/scripts/fix-inappwebview-proguard.sh"
+          bash "$GITHUB_WORKSPACE/.github/scripts/fetch_media_kit_libs.sh"
           flutter build apk --release --split-per-abi
 
       - name: 收集 App 产物
@@ -158,10 +166,18 @@ jobs:
       - name: 全面修复构建环境 & 代码语法
         run: bash "$GITHUB_WORKSPACE/.github/scripts/patch_android_build.sh" simple_live_tv_app
 
+      - name: 缓存 media_kit 预编译库（libmpv jar）
+        uses: actions/cache@v4
+        with:
+          path: ~/.pub-cache/hosted/pub.dev/media_kit_libs_android_video-*/android/build
+          key: media-kit-libs-${{ runner.os }}-1.1.7
+          restore-keys: media-kit-libs-${{ runner.os }}-
+
       - name: 编译 TV 端 Release APK
         working-directory: ./simple_live_tv_app
         run: |
           flutter pub get
+          bash "$GITHUB_WORKSPACE/.github/scripts/fetch_media_kit_libs.sh"
           flutter build apk --release --split-per-abi
 
       - name: 收集 TV 产物

@@ -70,10 +70,19 @@ jobs:
       - name: Fix inappwebview proguard (AGP 9 compat)
         run: bash .github/scripts/fix-inappwebview-proguard.sh
 
+      # 缓存 media_kit 的 libmpv 预编译 jar（Gradle 配置期会下载，失败无重试）
+      - name: Cache media_kit libs
+        uses: actions/cache@v4
+        with:
+          path: ~/.pub-cache/hosted/pub.dev/media_kit_libs_android_video-*/android/build
+          key: media-kit-libs-${{ runner.os }}-1.1.7
+          restore-keys: media-kit-libs-${{ runner.os }}-
+
       # 打包APK
       - name: Build APK
         run: |
           cd simple_live_app
+          bash "$GITHUB_WORKSPACE/.github/scripts/fetch_media_kit_libs.sh"
           flutter build apk --release --split-per-abi
 
       #上传Artifacts
