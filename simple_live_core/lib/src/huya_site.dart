@@ -146,9 +146,10 @@ class HuyaSite implements LiveSite {
     List<LivePlayQuality> qualities = <LivePlayQuality>[];
     var urlData = detail.data as HuyaUrlDataModel;
     if (urlData.bitRates.isEmpty) {
+      // 接口没给码率表时（多见于刚开播/已离线），只有「原画」是虎牙必然支持的
+      // 拉流语义（bitRate=0 不加 ratio 参数），不再硬造「高清 2000」这种未必存在的档
       urlData.bitRates = [
         HuyaBitRateModel(name: "原画", bitRate: 0),
-        HuyaBitRateModel(name: "高清", bitRate: 2000),
       ];
     }
 
@@ -371,12 +372,25 @@ class HuyaSite implements LiveSite {
 
     var biterates = tLiveInfo["tLiveStreamInfo"]["vBitRateInfo"]["value"];
     for (var item in biterates) {
-      var name = item["sDisplayName"].toString();
-      if (name.contains("HDR")) {
+      var rawName = item["sDisplayName"]?.toString() ?? "";
+      // HDR 档要走 hevc/hdr 通道，普通 flv 拉流拿不到，保持剔除
+      if (rawName.contains("HDR")) {
+        continue;
+      }
+      var bitRate =
+          item["iBitRate"] is num ? (item["iBitRate"] as num).toInt() : 0;
+      // 虎牙把「原画」这一档的 sDisplayName 也写成了码率名（蓝光8M/蓝光6M…），
+      // 只有 iBitRate=0 才是原画语义（取流时不带 ratio 参数）；照抄名字会出现
+      // 两个同名档位（例如 6000 与 0 都叫「蓝光6M」），观感上就是重复档。
+      var name = bitRate == 0 ? "原画" : rawName;
+      if (name.isEmpty) {
+        continue;
+      }
+      if (huyaBiterates.any((e) => e.name == name)) {
         continue;
       }
       huyaBiterates.add(HuyaBitRateModel(
-        bitRate: item["iBitRate"],
+        bitRate: bitRate,
         name: name,
       ));
     }
