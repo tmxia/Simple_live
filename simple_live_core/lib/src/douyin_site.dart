@@ -176,12 +176,70 @@ class DouyinSite implements LiveSite {
     return "";
   }
 
+  /// 解析抖音各种计数文本：1234 / 1234.0 / "1234" / "1.2万" / "1.2万+" / "3亿"
+  static int _countValue(dynamic value) {
+    if (value == null) return 0;
+    if (value is num) return value.toInt();
+    var text = value.toString().trim().replaceAll(",", "");
+    if (text.isEmpty) return 0;
+    var unit = 1;
+    if (text.endsWith("亿+")) {
+      unit = 100000000;
+      text = text.substring(0, text.length - 2);
+    } else if (text.endsWith("亿")) {
+      unit = 100000000;
+      text = text.substring(0, text.length - 1);
+    } else if (text.endsWith("万+")) {
+      unit = 10000;
+      text = text.substring(0, text.length - 2);
+    } else if (text.endsWith("万")) {
+      unit = 10000;
+      text = text.substring(0, text.length - 1);
+    } else if (text.endsWith("+")) {
+      text = text.substring(0, text.length - 1);
+    }
+    final parsed = double.tryParse(text);
+    if (parsed == null) return 0;
+    return (parsed * unit).round();
+  }
+
   /// 读取在线人数，字段缺失时返回 0
   static int _onlineCount(dynamic room) {
-    if (room is Map) {
-      final stats = room["room_view_stats"];
-      if (stats is Map) {
-        return int.tryParse(stats["display_value"].toString()) ?? 0;
+    if (room is! Map) return 0;
+    final rvs = room["room_view_stats"];
+    if (rvs is Map) {
+      for (final key in const [
+        "display_value",
+        "display_middle",
+        "display_short",
+        "display_middle_anchor",
+      ]) {
+        final count = _countValue(rvs[key]);
+        if (count > 0) return count;
+      }
+    }
+    return _countValue(room["user_count"]);
+  }
+
+  /// 分类页展示人数（分区接口专用）。
+  ///
+  /// `webcast/web/partition/detail/room/v2` 的 `room_view_stats.display_value` 对绝大多数
+  /// 小房间返回的就是 0（官方网页版 /categorynew/4_xxx 是同一条数据源，页面上同样显示 0），
+  /// 这类房间唯一非零的计数在 `stats.user_count_str` / `stats.total_user_str`（如 "2万+"、"5422"）。
+  /// 因此这里在线人数优先，取不到时回落到累计观看，避免分类页整屏都是 0。
+  static int _categoryHeat(dynamic room) {
+    final online = _onlineCount(room);
+    if (online > 0) return online;
+    if (room is! Map) return 0;
+    final stats = room["stats"];
+    if (stats is Map) {
+      for (final key in const [
+        "user_count_str",
+        "total_user_str",
+        "total_user",
+      ]) {
+        final count = _countValue(stats[key]);
+        if (count > 0) return count;
       }
     }
     return 0;
@@ -390,7 +448,11 @@ class DouyinSite implements LiveSite {
       }
     }
     _logDebug("抖音分区 ${category.id}: raw=${rawRooms.length} 解析=${items.length}");
-    return LiveCategoryResult(hasMore: items.length >= 15, items: items);
+    // 分区接口的原始顺序是「推荐序」，首屏会混入一堆 0 人小房间；分类页同样按人数降序，
+    // 和「热门」保持一致的展示口径。
+    final ordered = List<LiveRoomItem>.from(items)
+      ..sort((a, b) => b.online.compareTo(a.online));
+    return LiveCategoryResult(hasMore: items.length >= 15, items: ordered);
   }
 
   @override
@@ -480,8 +542,12 @@ class DouyinSite implements LiveSite {
     if (_hotSeen.length > 400) {
       _hotSeen.removeAll(_hotSeen.take(_hotSeen.length - 200).toList());
     }
+    // 官方 feed 只按推荐混排（实测首屏 444 万、2.3 万、2981 混在一起），
+    // 「热门」这一栏要的是热度从高到低，所以本地按在线人数做一次稳定降序。
+    final ordered = List<LiveRoomItem>.from(items)
+      ..sort((a, b) => b.online.compareTo(a.online));
     // 原始页满 10 条就认为还能继续翻
-    return LiveCategoryResult(hasMore: rawCount >= 10, items: items);
+    return LiveCategoryResult(hasMore: rawCount >= 10, items: ordered);
   }
 
   /// 从接口响应中取出房间列表，兼容两种结构：
@@ -576,7 +642,7 @@ class DouyinSite implements LiveSite {
       title: _firstText([room["title"]]),
       cover: _coverUrl(room["cover"]),
       userName: _firstText([ownerMap["nickname"]]),
-      online: _onlineCount(room),
+      online: _categoryHeat(room),
     );
   }
 
