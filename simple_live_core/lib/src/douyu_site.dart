@@ -49,6 +49,17 @@ class DouyuSite implements LiveSite, LatentQualitySite {
   /// 已经见过的档位（按 rate 去重，先出现的顺序不变，新档位追加在后面）
   final Map<String, List<LivePlayQuality>> _qualityMemo = {};
 
+  /// 进房时拿到的那份播放签名（`<签名>&tt=<秒>`）。
+  ///
+  /// 一次进房要依次拿「房间信息 → 档位 → 地址」，旧实现每步都重新请求
+  /// `homeH5Enc` 并跑一遍 quickjs，等于同一份签名拉三次。这里缓存同一个房间
+  /// 刚签好的结果，供档位/取流直接复用，少两次串行 HTTP + 两次 JS 求值。
+  /// 只缓存很短时间：`tt` 是秒级时间戳，过期了服务端会拒。
+  String _argsRoom = "";
+  String _argsValue = "";
+  DateTime _argsAt = DateTime.fromMillisecondsSinceEpoch(0);
+  static const Duration _argsTtl = Duration(seconds: 20);
+
   @override
   String id = "douyu";
 
@@ -249,14 +260,15 @@ class DouyuSite implements LiveSite, LatentQualitySite {
   Future<LiveRoomDetail> getRoomDetail({required String roomId}) async {
     Map roomInfo = await _getRoomInfo(roomId);
 
-    Map h5RoomInfo = await HttpClient.instance.getJson(
-      "https://www.douyu.com/swf_api/h5room/$roomId",
-      queryParameters: {},
-      header: {..._requestHeaders, 'referer': 'https://www.douyu.com/$roomId'},
-    );
-    String? showTime = h5RoomInfo["data"]?["show_time"]?.toString();
-
-    final playArgs = await _getFreshPlayArgs(roomInfo["room_id"].toString());
+    final rid = roomInfo["room_id"].toString();
+    // h5room 只为了展示「开播时长」，与播放签名互不依赖：并发跑，省一个 RTT；
+    // 它失败时也不再拖垮整次进房（拿不到时长而已，画面照常出）。
+    final started = await Future.wait<Object?>([
+      _getShowTime(rid, roomId),
+      _getFreshPlayArgs(rid),
+    ]);
+    final showTime = started[0] as String?;
+    final playArgs = started[1] as String;
 
     return LiveRoomDetail(
       cover: roomInfo["room_pic"].toString(),

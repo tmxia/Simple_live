@@ -36,8 +36,27 @@ extension DouyuRoomApi on DouyuSite {
     return roomInfo;
   }
 
-  Future<String> _resolveRealRoomId(String roomId) async {
+  /// 开播时长（只用于详情页展示）。失败不影响进房。
+  Future<String?> _getShowTime(String rid, String roomId) async {
     try {
+      final h5RoomInfo = await HttpClient.instance.getJson(
+        "https://www.douyu.com/swf_api/h5room/$rid",
+        queryParameters: {},
+        header: {..._requestHeaders, 'referer': 'https://www.douyu.com/$roomId'},
+      );
+      if (h5RoomInfo is Map) {
+        final data = h5RoomInfo["data"];
+        if (data is Map) {
+          return data["show_time"]?.toString();
+        }
+      }
+    } catch (_) {
+      // 展示字段，拿不到就算了
+    }
+    return null;
+  }
+
+  Future<String> _resolveRealRoomId(String roomId) async {    try {
       final html = await HttpClient.instance.getText(
         "https://www.douyu.com/$roomId",
         header: {

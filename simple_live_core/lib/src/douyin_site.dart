@@ -34,6 +34,12 @@ class DouyinSite implements LiveSite {
   /// 防止并发重复获取匿名cookie
   static Future<String>? _anonymousCookieRequest;
 
+  /// 「热门」列表已出现过的房间（本进程内），用于翻页去重。
+  ///
+  /// webcast/feed 是推荐流：服务端每页只回 20 条且会重排，翻页必然和前面大量
+  /// 重复。官方网页是在前端把重复条目丢掉再补位，这里做同样的事。
+  final Set<String> _hotSeen = <String>{};
+
   void _logDebug(String msg) {
     // 同时使用 print 和 CoreLog 确保日志输出
     print("[Douyin] $msg");
@@ -389,85 +395,93 @@ class DouyinSite implements LiveSite {
 
   @override
   Future<LiveCategoryResult> getRecommendRooms({int page = 1}) async {
-    // 2026-08 后抖音主推 webcast/feed 流接口：免 a_bogus 签名。
-    // 但该接口对 Cookie 很敏感：登录态正常，而 Cookie 里若混进被风控的旧 ttwid
-    // 会直接 444（返回空列表）。所以按「用户 Cookie → 匿名 ttwid → 裸请求」依次回退，
-    // 避免登录后热门反而变空。
+    // 抖音网页首页的「全部」就是这条 webcast/feed，也就是官方公开的热门列表。
+    // 参数必须和网页完全一致：
+    //  * 旧实现第 1 页只带了 5 个参数（没有 custom_count / action / action_type /
+    //    is_ssr / maxtime），服务端按「首页热门卡片」策略只回一小批推荐位，
+    //    所以列表看起来既不像全站热门、每刷新一次还完全换一批；
+    //  * 翻页参数名写成了 `max_time`，网页实际是 `maxtime`，服务端直接忽略，
+    //    于是每页都是同一批结果重排（实测 20 条里 7 条和上一页重复）。
+    // 另外「公开」= 不按账号投喂：优先用匿名 ttwid，登录 Cookie 只作为兜底。
     const url = "https://live.douyin.com/webcast/feed/";
-    // 第 1 页 = 首页 SSR 同款参数；第 2 页起必须走网页真实的「加载更多」参数：
-    // action=load_more + action_type=loadmore + custom_count + max_time。
-    // max_time 传当前毫秒时间戳（网页源码就是这么干的），配合 a_bogus 才会返回
-    // 一批全新的房间（实测与首页 0 重复）。之前 page 参数被直接忽略，
-    // 导致无论下拉多少次都是同一批 20 条，看起来就是「只有一页」。
-    final params = page <= 1
-        ? <String, String>{
-            "aid": "6383",
-            "app_name": "douyin_web",
-            "need_map": "1",
-            "is_draw": "1",
-            "inner_from_drawer": "0",
-            "enter_source": "web_homepage_hot_web_live_card",
-            "source_key": "web_homepage_hot_web_live_card",
-          }
-        : <String, String>{
-            "aid": "6383",
-            "app_name": "douyin_web",
-            "live_id": "1",
-            "device_platform": "web",
-            "language": "zh-CN",
-            "cookie_enabled": "true",
-            "channel": "channel_pc_web",
-            "request_tag_from": "web",
-            "need_map": "1",
-            "liveid": "1",
-            "is_draw": "1",
-            "inner_from_drawer": "0",
-            "custom_count": "50",
-            "action": "load_more",
-            "action_type": "loadmore",
-            "enter_source": "web_homepage_hot_web_live_card",
-            "source_key": "web_homepage_hot_web_live_card",
-            "is_ssr": "true",
-            "max_time": "${DateTime.now().millisecondsSinceEpoch}",
-          };
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final loadMore = page > 1;
 
     final cookieVariants = <String>[];
-    if (cookie.isNotEmpty) cookieVariants.add(cookie);
     final anon = await _getAnonymousCookie();
     if (anon.isNotEmpty) cookieVariants.add(anon);
+    if (cookie.isNotEmpty && cookie != anon) cookieVariants.add(cookie);
     cookieVariants.add("");
 
-    // 第 2 页起的 load_more 网页上是带 a_bogus 的，这里统一签名后再请求
-    final requestUrl =
-        page <= 1 ? url : buildSignedUrl(url, {...params, "msToken": generateMsToken()});
+    final items = <LiveRoomItem>[];
+    var rawCount = 0;
+    // 一页原始数据只有 20 条，去重后可能不够一屏：最多补取两次
+    final maxAttempts = loadMore ? 3 : 1;
+    for (var attempt = 0; attempt < maxAttempts; attempt++) {
+      final params = <String, String>{
+        "aid": "6383",
+        "app_name": "douyin_web",
+        "live_id": "1",
+        "device_platform": "web",
+        "language": "zh-CN",
+        "cookie_enabled": "true",
+        "channel": "channel_pc_web",
+        "request_tag_from": "web",
+        "need_map": "1",
+        "liveid": "1",
+        "is_draw": "1",
+        "inner_from_drawer": "0",
+        "custom_count": "50",
+        "action": "load_more",
+        "action_type": "loadmore",
+        "enter_source": "web_homepage_hot_web_live_card",
+        "source_key": "web_homepage_hot_web_live_card",
+        "is_ssr": "true",
+        // 官方首屏传 0，「加载更多」传当前毫秒时间戳（网页源码同款写法）
+        "maxtime": loadMore ? "$nowMs" : "0",
+      };
+      final requestUrl =
+          buildSignedUrl(url, {...params, "msToken": generateMsToken()});
 
-    for (var i = 0; i < cookieVariants.length; i++) {
-      final cookieValue = cookieVariants[i];
-      try {
-        final reqHeader = Map<String, dynamic>.from(headers)..remove("cookie");
-        if (cookieValue.isNotEmpty) reqHeader["cookie"] = cookieValue;
-        var result = await HttpClient.instance.getJson(
-          requestUrl,
-          queryParameters: page <= 1 ? params : null,
-          header: reqHeader,
-        );
-        final rawRooms = _extractRoomList(result);
-        var items = <LiveRoomItem>[];
-        for (var envelope in rawRooms) {
-          final roomItem = _parseFeedEnvelope(envelope) ?? _parseV2Item(envelope);
-          if (roomItem != null) items.add(roomItem);
+      for (var i = 0; i < cookieVariants.length; i++) {
+        final cookieValue = cookieVariants[i];
+        try {
+          final reqHeader = Map<String, dynamic>.from(headers)
+            ..remove("cookie");
+          if (cookieValue.isNotEmpty) reqHeader["cookie"] = cookieValue;
+          final result = await HttpClient.instance.getJson(
+            requestUrl,
+            header: reqHeader,
+          );
+          final rawRooms = _extractRoomList(result);
+          rawCount = rawRooms.length;
+          for (final envelope in rawRooms) {
+            final roomItem =
+                _parseFeedEnvelope(envelope) ?? _parseV2Item(envelope);
+            if (roomItem == null) continue;
+            // 翻页时丢掉已经出现过的房间；首屏只登记，不过滤
+            if (loadMore && _hotSeen.contains(roomItem.roomId)) continue;
+            items.add(roomItem);
+          }
+          _logDebug(
+              "抖音热门 p$page(${attempt + 1}): cookie方式=${cookieValue.isEmpty ? "裸请求" : (cookieValue == anon ? "匿名ttwid" : "登录")} "
+              "raw=${rawRooms.length} 新增=${items.length}");
+          if (items.isNotEmpty) break;
+        } catch (e) {
+          _logDebug("抖音热门 p$page 请求失败(方式$i): $e");
         }
-        _logDebug(
-            "抖音热门 p$page: cookie方式=${i == 0 && cookie.isNotEmpty ? "登录" : (cookieValue.isEmpty ? "裸请求" : "匿名ttwid")} "
-            "raw=${rawRooms.length} 解析=${items.length}");
-        if (items.isNotEmpty) {
-          return LiveCategoryResult(hasMore: items.length >= 10, items: items);
-        }
-      } catch (e) {
-        _logDebug("抖音热门 p$page 请求失败(方式$i): $e");
       }
+      if (items.length >= 10) break;
     }
-    return LiveCategoryResult(hasMore: false, items: const []);
+
+    for (final item in items) {
+      _hotSeen.add(item.roomId);
+    }
+    if (_hotSeen.length > 400) {
+      _hotSeen.removeAll(_hotSeen.take(_hotSeen.length - 200).toList());
+    }
+    // 原始页满 10 条就认为还能继续翻
+    return LiveCategoryResult(hasMore: rawCount >= 10, items: items);
   }
 
   /// 从接口响应中取出房间列表，兼容两种结构：
@@ -995,16 +1009,19 @@ class DouyinSite implements LiveSite {
         var hlsList = hlsMap.values.cast<String>().toList();
         for (var quality in qualityOptions) {
           int level = asT<int?>(quality["level"]) ?? 0;
-          // 抖音默认走线路 2（HLS）：FLV 是大码率裸流，电视盒子软/硬解容易掉帧，
-          // HLS 分片码率平滑、起播更稳；线路 1 仍保留 FLV 供手动切换。
+          // 线路顺序：FLV 第一，HLS 第二。
+          // 抖音的 HLS 是 5s 一片的大分片（实测 3MB/片），mpv 起播要先拿
+          // m3u8、再等首个分片落盘，边缘未预热时首帧能拖到 8s+；FLV 是连续流，
+          // 首帧 0.3~0.6s，不吃分片窗口。HLS 仍保留为线路 2，个别设备 FLV 掉帧
+          // 时可以手动切回去。
           List<String> urls = [];
-          var hlsIndex = hlsList.length - level;
-          if (hlsIndex >= 0 && hlsIndex < hlsList.length) {
-            urls.add(hlsList[hlsIndex]);
-          }
           var flvIndex = flvList.length - level;
           if (flvIndex >= 0 && flvIndex < flvList.length) {
             urls.add(flvList[flvIndex]);
+          }
+          var hlsIndex = hlsList.length - level;
+          if (hlsIndex >= 0 && hlsIndex < hlsList.length) {
+            urls.add(hlsList[hlsIndex]);
           }
           var qualityItem = LivePlayQuality(
             quality: quality["name"]?.toString() ?? "",
@@ -1033,14 +1050,14 @@ class DouyinSite implements LiveSite {
           var main = node is Map ? node["main"] : null;
           var mainMap = main is Map ? main : const {};
 
-          // 同上：HLS 排第一，默认线路走 HLS
-          var hlsUrl = mainMap["hls"]?.toString();
-          if (hlsUrl != null && hlsUrl.isNotEmpty) {
-            urls.add(hlsUrl);
-          }
+          // 同上：FLV 排第一（首帧不等分片），HLS 作为线路 2
           var flvUrl = mainMap["flv"]?.toString();
           if (flvUrl != null && flvUrl.isNotEmpty) {
             urls.add(flvUrl);
+          }
+          var hlsUrl = mainMap["hls"]?.toString();
+          if (hlsUrl != null && hlsUrl.isNotEmpty) {
+            urls.add(hlsUrl);
           }
 
           var qualityItem = LivePlayQuality(

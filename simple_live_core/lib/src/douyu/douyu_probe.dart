@@ -136,7 +136,8 @@ extension DouyuAuthProbeApi on DouyuSite {
       return passed;
     }
     try {
-      return await _getFreshPlayArgs(roomId, fallback: null);
+      // 探测要的是「现在这张票还能不能用」，必须拿新签名，不能吃进房缓存
+      return await _getFreshPlayArgs(roomId, fallback: null, force: true);
     } catch (_) {
       return null;
     }
