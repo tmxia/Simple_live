@@ -539,6 +539,7 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     currentLineInfo.value = "线路${currentLineIndex + 1}";
 
     mediaErrorRetryCount = 0;
+    _endRecoveries = 0;
     _resetStallState();
     _pictureStep = 0;
     _softwareDecoded = false;
@@ -555,6 +556,7 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     }
 
     mediaErrorRetryCount = 0;
+    _endRecoveries = 0;
     _resetStallState();
     setPlayer();
     _scheduleUrlRefresh();
@@ -611,7 +613,7 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     }
   }
 
-  void initPlaylist() async {
+  Future<void> initPlaylist() async {
     currentLineInfo.value = "线路${currentLineIndex + 1}";
     errorMsg.value = "";
 
@@ -689,30 +691,71 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
 
   @override
   void mediaEnd() async {
-    super.mediaEnd();
-    // 直播真正结束（主播下播/回放播完）后不再续期
+    // 不调用基类 mediaEnd：它会把「播放结束」转成 mediaError 并硬重建渲染器、
+    // 重开旧 playlist。对虎牙这种地址 5 分钟就过期的源，重开旧地址必然 403，
+    // 只会在「重建 → 失败 → 重建」里打转，还会把房间刷成未开播。
+    WakelockPlus.disable();
+    // 主动换源会先关掉旧流，这一次「播放结束」是预期内的，不能当成主播下播
+    if (_refreshingPlayUrl ||
+        (_lastUrlRefreshAt != null &&
+            DateTime.now().difference(_lastUrlRefreshAt!) <
+                const Duration(seconds: 5))) {
+      Log.d("播放结束来自主动换源，忽略");
+      return;
+    }
     _cancelUrlRefresh();
-    if (mediaErrorRetryCount < 2) {
-      Log.d("播放结束，尝试第${mediaErrorRetryCount + 1}次刷新");
-      if (mediaErrorRetryCount == 1) {
-        
-        await Future.delayed(const Duration(seconds: 1));
+
+    // 回放 / 录像：播完就是播完
+    if (isVod.value) {
+      if (mediaErrorRetryCount < 2) {
+        Log.d("回放结束，尝试第${mediaErrorRetryCount + 1}次刷新");
+        if (mediaErrorRetryCount == 1) {
+          await Future.delayed(const Duration(seconds: 1));
+        }
+        mediaErrorRetryCount += 1;
+        setPlayer();
+        return;
       }
-      mediaErrorRetryCount += 1;
-      
-      setPlayer();
+      liveStatus.value = false;
       return;
     }
 
-    Log.d("播放结束");
-    
-    if (playUrls.length - 1 == currentLineIndex) {
-      liveStatus.value = false;
-    } else {
-      changePlayLine(currentLineIndex + 1);
-
-      
+    // 直播里播放器「自然结束」绝大多数是 CDN 断流 / 地址过期，不是主播下播。
+    // 旧逻辑走到最后一条线路就把 liveStatus 置 false，房间会瞬间变成「未开播」，
+    // 而主播其实还在播——这就是「播着播着停掉、显示未开播」的来源。
+    if (mediaErrorRetryCount < 1) {
+      mediaErrorRetryCount += 1;
+      Log.d("播放中断，当前线路重试一次");
+      await initPlaylist();
+      _scheduleUrlRefresh();
+      return;
     }
+    if (playUrls.length - 1 > currentLineIndex) {
+      Log.d("播放中断，切换到线路${currentLineIndex + 2}");
+      changePlayLine(currentLineIndex + 1);
+      return;
+    }
+    // 最后一条线路也结束了：先重新取流续播，取流失败再去问房间状态
+    _endRecoveries++;
+    mediaErrorRetryCount = 0;
+    if (_endRecoveries <= 5) {
+      Log.d("播放结束疑似断流，重新取流（第$_endRecoveries次）");
+      await Future.delayed(
+          Duration(milliseconds: _endRecoveries == 1 ? 400 : 1200));
+      if (await _refreshPlayUrlAndResume()) {
+        return;
+      }
+    }
+    // 只有房间状态明确「已下播」才显示未开播；查不到就保留播放器并提示重连
+    final stillLive = await _probeLiveStatus();
+    if (stillLive == false) {
+      Log.d("播放结束，房间已下播");
+      liveStatus.value = false;
+      return;
+    }
+    Log.d("播放结束但房间未确认下播(stillLive=$stillLive)，不置未开播");
+    errorMsg.value = "直播流中断，点刷新可重连";
+    SmartDialog.showToast("直播流中断，正在重连");
   }
 
   int mediaErrorRetryCount = 0;
@@ -933,6 +976,12 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
   /// 是否正在重新取流（避免续期定时器与 mediaError 并发取流）
   bool _refreshingPlayUrl = false;
 
+  /// 上一次成功换源的时间：换源瞬间旧流会报一次「播放结束」，要放过
+  DateTime? _lastUrlRefreshAt;
+
+  /// 「播放结束但房间仍在播」的连续重连次数
+  int _endRecoveries = 0;
+
   bool _disposed = false;
 
   /// 线路标识：只取 host + path。
@@ -951,6 +1000,13 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     _urlRefreshTimer?.cancel();
     _urlRefreshTimer = null;
     if (_disposed || isVod.value || playUrls.isEmpty || currentLineIndex < 0) {
+      return;
+    }
+    // 虎牙 flv 地址里的 wsTime 只约束「握手」：实测同一个只有 5 分钟有效期的地址，
+    // 建立连接后可以连续拉 296MB / 7 分钟不断流。按有效期主动重开播放器，
+    // 等于每 2~3 分钟把正在播的流打断一次，还会和 mediaEnd 抢跑（见下面「未开播」）。
+    // 所以虎牙不做主动续期，真断流交给 mediaError / mediaEnd 的重新取流。
+    if (site.id == Constant.kHuya) {
       return;
     }
     var index = currentLineIndex.clamp(0, playUrls.length - 1);
@@ -990,13 +1046,13 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
   }
 
   /// 保持当前画质与线路重新取流并续播。
-  /// 失败不弹窗：交给 mediaError 的线路轮换处理。
-  Future<void> _refreshPlayUrlAndResume() async {
+  /// 返回是否换源成功；失败不弹窗，交给 mediaEnd / mediaError 继续重试。
+  Future<bool> _refreshPlayUrlAndResume() async {
     if (_refreshingPlayUrl || _disposed) {
-      return;
+      return false;
     }
     if (detail.value == null || qualites.isEmpty || currentQuality < 0) {
-      return;
+      return false;
     }
     _refreshingPlayUrl = true;
     var keepLine = currentLineIndex;
@@ -1017,12 +1073,30 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
           : 0;
       currentLineInfo.value = "线路${currentLineIndex + 1}";
       mediaErrorRetryCount = 0;
-      initPlaylist();
+      _endRecoveries = 0;
+      await initPlaylist();
+      _lastUrlRefreshAt = DateTime.now();
       _scheduleUrlRefresh();
+      return true;
     } catch (e) {
       Log.d("主动续期失败: $e");
+      return false;
     } finally {
       _refreshingPlayUrl = false;
+    }
+  }
+
+  /// 房间状态探测：true=在播，false=已下播，null=查不到（网络/接口异常）
+  Future<bool?> _probeLiveStatus() async {
+    try {
+      final id = rxRoomId.value;
+      if (id.isEmpty) {
+        return null;
+      }
+      return await site.liveSite.getLiveStatus(roomId: id);
+    } catch (e) {
+      Log.d("房间状态探测失败: $e");
+      return null;
     }
   }
 

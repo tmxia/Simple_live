@@ -364,6 +364,7 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     currentLineInfo.value = "线路${currentLineIndex + 1}";
     
     mediaErrorRetryCount = 0;
+    _endRecoveries = 0;
     _resetStallState();
     _pictureStep = 0;
     _softwareDecoded = false;
@@ -376,6 +377,7 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     PlayerMemory.instance.setLastLine(site.id, index);
     
     mediaErrorRetryCount = 0;
+    _endRecoveries = 0;
     _resetStallState();
     setPlayer();
   }
@@ -603,26 +605,115 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
 
   @override
   void mediaEnd() async {
-    if (mediaErrorRetryCount < 2) {
-      Log.d("播放结束，尝试第${mediaErrorRetryCount + 1}次刷新");
-      if (mediaErrorRetryCount == 1) {
-        
-        await Future.delayed(const Duration(seconds: 1));
-      }
-      mediaErrorRetryCount += 1;
-      
-      setPlayer();
+    // 主动重新取流会先关掉旧流，这次「播放结束」是预期内的
+    if (_refreshingPlayUrl) {
+      Log.d("播放结束来自主动换源，忽略");
       return;
     }
 
-    Log.d("播放结束");
-    
-    if (playUrls.length - 1 == currentLineIndex) {
+    // 回放 / 录像：播完就是播完
+    if (isVod.value) {
+      if (mediaErrorRetryCount < 2) {
+        Log.d("回放结束，尝试第${mediaErrorRetryCount + 1}次刷新");
+        if (mediaErrorRetryCount == 1) {
+          await Future.delayed(const Duration(seconds: 1));
+        }
+        mediaErrorRetryCount += 1;
+        setPlayer();
+        return;
+      }
       liveStatus.value = false;
-    } else {
-      changePlayLine(currentLineIndex + 1);
+      return;
+    }
 
-      
+    // 直播「自然结束」基本是 CDN 断流 / 地址过期，不是主播下播。
+    // 旧逻辑走到最后一条线路就把 liveStatus 置 false，房间瞬间变成「未开播」。
+    if (mediaErrorRetryCount < 1) {
+      mediaErrorRetryCount += 1;
+      Log.d("播放中断，当前线路重试一次");
+      setPlayer();
+      return;
+    }
+    if (playUrls.length - 1 > currentLineIndex) {
+      Log.d("播放中断，切换到线路${currentLineIndex + 2}");
+      changePlayLine(currentLineIndex + 1);
+      return;
+    }
+    // 最后一条线路也结束了：先重新取流（TV 之前完全没有这个能力，地址一过期换线也是死链）
+    _endRecoveries++;
+    mediaErrorRetryCount = 0;
+    if (_endRecoveries <= 5) {
+      Log.d("播放结束疑似断流，重新取流（第$_endRecoveries次）");
+      await Future.delayed(
+          Duration(milliseconds: _endRecoveries == 1 ? 400 : 1200));
+      if (await _refreshPlayUrlAndResume()) {
+        return;
+      }
+    }
+    final stillLive = await _probeLiveStatus();
+    if (stillLive == false) {
+      Log.d("播放结束，房间已下播");
+      liveStatus.value = false;
+      return;
+    }
+    Log.d("播放结束但房间未确认下播(stillLive=$stillLive)，不置未开播");
+    errorMsg.value = "直播流中断，点刷新可重连";
+    SmartDialog.showToast("直播流中断，正在重连");
+  }
+
+  /// 是否正在重新取流，避免并发
+  bool _refreshingPlayUrl = false;
+
+  /// 「播放结束但房间仍在播」的连续重连次数
+  int _endRecoveries = 0;
+
+  /// 保持当前画质与线路重新取流并续播，返回是否成功
+  Future<bool> _refreshPlayUrlAndResume() async {
+    if (_refreshingPlayUrl ||
+        detail.value == null ||
+        playUrls.isEmpty ||
+        qualites.isEmpty ||
+        currentQuality < 0) {
+      return false;
+    }
+    _refreshingPlayUrl = true;
+    var keepLine = currentLineIndex;
+    try {
+      final playUrl = await site.liveSite.getPlayUrls(
+        detail: detail.value!,
+        quality: qualites[currentQuality],
+      );
+      if (playUrl.urls.isEmpty) {
+        return false;
+      }
+      playUrls.value = playUrl.urls;
+      playHeaders = playUrl.headers;
+      currentLineIndex = keepLine >= 0 && keepLine < playUrl.urls.length
+          ? keepLine
+          : 0;
+      currentLineInfo.value = "线路${currentLineIndex + 1}";
+      mediaErrorRetryCount = 0;
+      _endRecoveries = 0;
+      await setPlayer();
+      return true;
+    } catch (e) {
+      Log.d("重新取流失败: $e");
+      return false;
+    } finally {
+      _refreshingPlayUrl = false;
+    }
+  }
+
+  /// 房间状态探测：true=在播，false=已下播，null=查不到
+  Future<bool?> _probeLiveStatus() async {
+    try {
+      if (roomId.isEmpty) {
+        return null;
+      }
+      return await site.liveSite.getLiveStatus(roomId: roomId);
+    } catch (e) {
+      Log.d("房间状态探测失败: $e");
+      return null;
     }
   }
 
@@ -736,6 +827,16 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     }
 
     if (playUrls.length - 1 == currentLineIndex) {
+      // 最后一条线路也报错：地址过期/断流时旧 URL 换线同样是死链，先重新取流
+      _endRecoveries++;
+      mediaErrorRetryCount = 0;
+      if (_endRecoveries <= 3 && await _refreshPlayUrlAndResume()) {
+        return;
+      }
+      final stillLive = await _probeLiveStatus();
+      if (stillLive != false) {
+        Log.d("播放失败但房间未确认下播(stillLive=$stillLive)");
+      }
       errorMsg.value = "播放失败";
       SmartDialog.showToast("播放失败:$error");
     } else {
