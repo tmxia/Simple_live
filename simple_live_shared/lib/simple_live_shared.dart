@@ -23,6 +23,7 @@ export 'src/services/picture_guard.dart';
 export 'src/services/video_stats.dart';
 export 'src/services/local_storage_service.dart';
 export 'src/services/latent_quality_watcher.dart';
+export 'src/services/account/auth_verify.dart';
 export 'src/services/account/site_cookie_account_service.dart';
 export 'src/services/account/douyu_account_base.dart';
 export 'src/services/account/douyin_account_base.dart';
