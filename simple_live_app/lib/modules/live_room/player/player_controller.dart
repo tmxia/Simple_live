@@ -1,7 +1,5 @@
 import 'dart:async';
 import 'dart:io';
-import 'package:auto_orientation_v2/auto_orientation_v2.dart';
-import 'package:device_info_plus/device_info_plus.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:floating/floating.dart';
 import 'package:flutter/material.dart';
@@ -374,8 +372,6 @@ mixin PlayerDanmakuMixin on PlayerStateMixin {
   }
 }
 mixin PlayerSystemMixin on PlayerMixin, PlayerStateMixin, PlayerDanmakuMixin {
-  final DeviceInfoPlugin deviceInfo = DeviceInfoPlugin();
-
   final pip = Floating();
   StreamSubscription<PiPStatus>? _pipSubscription;
 
@@ -504,36 +500,21 @@ mixin PlayerSystemMixin on PlayerMixin, PlayerStateMixin, PlayerDanmakuMixin {
   }
 
   /// 设置横屏
+  ///
+  /// 只用 Flutter 自带的屏幕方向 API。原来 iOS < 16 走 auto_orientation_v2，
+  /// 但那个包在 android/build.gradle 里写死了自己的 AGP + Kotlin classpath
+  /// （AGP 9.x / Kotlin 2.4），Android 上又一行都用不到，却会把整个构建拖去
+  /// 下载一套跟工程版本不一致的工具链 —— 官方 Maven 一次 429 就整个构建失败。
   Future setLandscapeOrientation() async {
-    if (await beforeIOS16()) {
-      AutoOrientation.landscapeAutoMode();
-    } else {
-      SystemChrome.setPreferredOrientations([
-        DeviceOrientation.landscapeLeft,
-        DeviceOrientation.landscapeRight,
-      ]);
-    }
+    await SystemChrome.setPreferredOrientations([
+      DeviceOrientation.landscapeLeft,
+      DeviceOrientation.landscapeRight,
+    ]);
   }
 
   /// 设置竖屏
   Future setPortraitOrientation() async {
-    if (await beforeIOS16()) {
-      AutoOrientation.portraitAutoMode();
-    } else {
-      await SystemChrome.setPreferredOrientations(DeviceOrientation.values);
-    }
-  }
-
-  /// 是否是IOS16以下
-  Future<bool> beforeIOS16() async {
-    if (Platform.isIOS) {
-      var info = await deviceInfo.iosInfo;
-      var version = info.systemVersion;
-      var versionInt = int.tryParse(version.split('.').first) ?? 0;
-      return versionInt < 16;
-    } else {
-      return false;
-    }
+    await SystemChrome.setPreferredOrientations(DeviceOrientation.values);
   }
 
   Future saveScreenshot() async {
