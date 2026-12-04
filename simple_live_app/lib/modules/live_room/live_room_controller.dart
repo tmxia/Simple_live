@@ -586,9 +586,14 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     if (qData["bvid"] != null) {
       currentReplayBvid = qData["bvid"].toString();
     }
+    // 回放的 bilivideo 链接同样要 referer（+ 大会员档要 cookie），无 referer 直接 403。
+    // 以前只有直播取流会写 playHeaders，从回放列表直接进 VOD 时这里是空的。
+    if (qData["headers"] is Map) {
+      playHeaders = (qData["headers"] as Map)
+          .map((k, v) => MapEntry(k.toString(), v.toString()));
+    }
 
     String url = qData["url"].toString();
-    String? audioUrl = qData["audioUrl"]?.toString();
     
     playUrls.clear();
     playUrls.add(url);
@@ -597,21 +602,65 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     currentLineInfo.value = "默认线路";
     initPlaylist();
 
-    
-    if (audioUrl != null && audioUrl.isNotEmpty) {
-      if (player.platform is NativePlayer) {
-        
-        Future.delayed(const Duration(milliseconds: 500), () async {
-          try {
-            await (player.platform as NativePlayer).command(["audio-add", audioUrl]);
-            // 只有 DASH 需要外挂音轨；原生 MP4 没有 audioUrl，走不到这里。
-            // 别在这句里写死「1080P」：真实档位以 quality.quality 为准。
-            Log.d("DASH 分轨：已把音频轨挂到 ${quality.quality}");
-          } catch (e) {
-            Log.e("合并音频失败: $e", StackTrace.current);
-          }
-        });
+    _attachReplayAudio(quality.quality, qData);
+  }
+
+  /// DASH 档的音轨是独立一条 m4s，得让 mpv 用 audio-add 挂上去。
+  ///
+  /// 坑（实测）：bilivideo 对音轨也校验 Referer，裸请求直接 403；而 audio-add 是
+  /// 「另开一个文件」，media_kit 在 on_load 里写的 http-header-fields 只作用于当前
+  /// 那个视频文件，新开的音轨拿不到请求头 —— 表现就是画面 1080P 正常、音频轨为空。
+  /// 所以必须在 audio-add 之前把 referrer / UA / cookie 重新写给 mpv 一遍。
+  Future<void> _attachReplayAudio(String label, Map qData) async {
+    var audioUrl = qData["audioUrl"]?.toString();
+    if (audioUrl == null || audioUrl.isEmpty) return;
+    if (player.platform is! NativePlayer) return;
+    final pp = player.platform as NativePlayer;
+
+    final headers = <String, String>{...?playHeaders};
+
+    // 等主文件真正载入：mpv 在还没载入文件时执行 audio-add 会直接报错
+    for (var i = 0; i < 60; i++) {
+      if (_disposed) return;
+      if (player.state.duration > Duration.zero) break;
+      await Future.delayed(const Duration(milliseconds: 100));
+    }
+    if (_disposed) return;
+
+    try {
+      final referer = headers["referer"];
+      if (referer != null && referer.isNotEmpty) {
+        await pp.setProperty("referrer", referer);
       }
+      final ua = headers["user-agent"];
+      if (ua != null && ua.isNotEmpty) {
+        await pp.setProperty("user-agent", ua);
+      }
+      final cookie = headers["cookie"] ?? "";
+      if (cookie.isNotEmpty) {
+        await pp.setProperty("http-header-fields", "Cookie: $cookie");
+      }
+    } catch (e) {
+      Log.e("回放音轨请求头设置失败: $e", StackTrace.current);
+    }
+
+    // audio-add 成功但 mpv 内部 403 时不会有异常，所以用「有没有真的音轨」复核一次
+    for (var attempt = 0; attempt < 2; attempt++) {
+      if (_disposed) return;
+      try {
+        await pp.command(["audio-add", audioUrl, "select"]);
+      } catch (e) {
+        Log.e("合并音频失败: $e", StackTrace.current);
+      }
+      await Future.delayed(const Duration(milliseconds: 1200));
+      if (_disposed) return;
+      final hasAudio = player.state.tracks.audio
+          .any((t) => t.id != "auto" && t.id != "no");
+      if (hasAudio) {
+        Log.d("DASH 分轨：$label 已挂上音频轨");
+        return;
+      }
+      Log.w("DASH 分轨：$label 第 ${attempt + 1} 次挂载后仍无音轨，重试");
     }
   }
 
@@ -657,10 +706,17 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     try {
       
       if (site.liveSite is BiliBiliSite) {
-        var url = await (site.liveSite as BiliBiliSite).getReplayUrlByCid(currentReplayBvid, targetCid);
+        // 选集也按「DASH 最高档 + 独立音轨」取，否则切一集就从 1080P 掉回 720P
+        var stream = await (site.liveSite as BiliBiliSite)
+            .getReplayStreamByCid(currentReplayBvid, targetCid);
+        var url = stream?["url"]?.toString() ?? "";
         
         SmartDialog.dismiss(status: SmartStatus.loading);
         if (url.isNotEmpty) {
+          if (stream!["headers"] is Map) {
+            playHeaders = (stream["headers"] as Map)
+                .map((k, v) => MapEntry(k.toString(), v.toString()));
+          }
           playUrls.clear();
           playUrls.add(url);
           currentLineIndex = 0;
@@ -668,6 +724,7 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
           
           final media = Media(url, httpHeaders: playHeaders);
           await player.open(Playlist([media]));
+          _attachReplayAudio("第 ${index + 1} 集", stream);
           errorMsg.value = "";
         } else {
           SmartDialog.showToast("获取播放地址失败");

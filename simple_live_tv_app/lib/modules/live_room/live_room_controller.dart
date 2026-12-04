@@ -436,6 +436,11 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     if (qData["bvid"] != null) {
       currentReplayBvid = qData["bvid"].toString();
     }
+    // 回放的 bilivideo 链接要 referer（大会员档还要 cookie），无 referer 直接 403
+    if (qData["headers"] is Map) {
+      playHeaders = (qData["headers"] as Map)
+          .map((k, v) => MapEntry(k.toString(), v.toString()));
+    }
 
     String url = qData["url"].toString();
     playUrls.clear();
@@ -444,24 +449,60 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     currentLineIndex = 0;
     currentLineInfo.value = "默认线路";
     setPlayer(); 
-    _attachDashAudio(quality, qData);
+    _attachDashAudio(quality.quality, qData);
   }
 
-  /// B站 DASH 档只有视频轨，音频是单独一条。TV 原来直接把 audioUrl 丢掉，
-  /// 一切到 DASH 档就是无声；这里和手机端一样用 mpv 的 audio-add 挂上去。
-  /// 原生 MP4 档没有 audioUrl，不会走到这里。
-  void _attachDashAudio(LivePlayQuality quality, Map qData) {
+  /// B站 DASH 档只有视频轨，音频是单独一条 m4s。
+  ///
+  /// 坑（实测）：bilivideo 对音轨也校验 Referer，裸请求 403；audio-add 是「另开
+  /// 一个文件」，setPlayer 里 Media(httpHeaders) 只作用于主文件，音轨拿不到 ——
+  /// 表现就是画面正常、没声音。所以 audio-add 前要把 referrer/cookie 重新写给 mpv。
+  Future<void> _attachDashAudio(String label, Map qData) async {
     var audioUrl = qData["audioUrl"]?.toString();
     if (audioUrl == null || audioUrl.isEmpty) return;
     if (player.platform is! NativePlayer) return;
-    Future.delayed(const Duration(milliseconds: 600), () async {
+    final pp = player.platform as NativePlayer;
+
+    try {
+      // 等主文件真正载入：mpv 还没载入文件时 audio-add 会直接报错
+      for (var i = 0; i < 60; i++) {
+        if (player.state.duration > Duration.zero) break;
+        await Future.delayed(const Duration(milliseconds: 100));
+      }
+
+      final referer = playHeaders?["referer"];
+      if (referer != null && referer.isNotEmpty) {
+        await pp.setProperty("referrer", referer);
+      }
+      final ua = playHeaders?["user-agent"];
+      if (ua != null && ua.isNotEmpty) {
+        await pp.setProperty("user-agent", ua);
+      }
+      final cookie = playHeaders?["cookie"] ?? "";
+      if (cookie.isNotEmpty) {
+        await pp.setProperty("http-header-fields", "Cookie: $cookie");
+      }
+    } catch (e) {
+      Log.e("回放音轨请求头设置失败: $e", StackTrace.current);
+    }
+
+    // audio-add 成功但 mpv 内部 403 时不会有异常，用「有没有真的音轨」复核一次
+    for (var attempt = 0; attempt < 2; attempt++) {
       try {
-        await (player.platform as NativePlayer).command(["audio-add", audioUrl]);
-        Log.d("DASH 分轨：已把音频轨挂到 ${quality.quality}");
+        await pp.command(["audio-add", audioUrl, "select"]);
+        await Future.delayed(const Duration(milliseconds: 1200));
+        final hasAudio = player.state.tracks.audio
+            .any((t) => t.id != "auto" && t.id != "no");
+        if (hasAudio) {
+          Log.d("DASH 分轨：$label 已挂上音频轨");
+          return;
+        }
+        Log.w("DASH 分轨：$label 第 ${attempt + 1} 次挂载后仍无音轨，重试");
       } catch (e) {
         Log.e("合并音频失败: $e", StackTrace.current);
+        return;
       }
-    });
+    }
   }
 
   Future<void> changeVodPage(int index) async {
@@ -471,14 +512,22 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     
     try {
       if (site.liveSite is BiliBiliSite) {
-        var url = await (site.liveSite as BiliBiliSite).getReplayUrlByCid(currentReplayBvid, targetCid);
+        // 选集同样按 DASH 最高档取，避免切集从 1080P 掉回 720P
+        var stream = await (site.liveSite as BiliBiliSite)
+            .getReplayStreamByCid(currentReplayBvid, targetCid);
+        var url = stream?["url"]?.toString() ?? "";
         if (url.isNotEmpty) {
+          if (stream!["headers"] is Map) {
+            playHeaders = (stream["headers"] as Map)
+                .map((k, v) => MapEntry(k.toString(), v.toString()));
+          }
           playUrls.clear();
           playUrls.add(url);
           currentLineIndex = 0;
           vodCurrentIndex.value = index;
           await setPlayer();
           SmartDialog.dismiss(status: SmartStatus.loading);
+          _attachDashAudio("第 ${index + 1} 集", stream);
         } else {
           SmartDialog.dismiss(status: SmartStatus.loading);
           SmartDialog.showToast("获取地址失败");

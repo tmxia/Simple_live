@@ -1005,11 +1005,57 @@ class BiliBiliSite implements LiveSite {
     }
   }
 
-  /// 回放地址（不属于 LiveSite 接口，由两端回放逻辑直接调用）
-  Future<String> getReplayUrlByCid(String videoId, String cid) async {
+  /// 回放选集的单集取流（不属于 LiveSite 接口，由两端回放逻辑直接调用）。
+  ///
+  /// 返回 `{url, audioUrl, qn, headers}`：与 getReplayQualities 同一套规则，
+  /// 优先拿 DASH 的最高档（1080P 只有 DASH 有），音轨单独给，由播放侧用
+  /// audio-add 挂上；DASH 不可用时退回 MP4 单文件（音视频一体，最高 720P）。
+  /// 以前这里只返回一个 url 且固定 fnval=1，切集就会从 1080P 掉回 720P。
+  Future<Map<String, dynamic>?> getReplayStreamByCid(
+    String videoId,
+    String cid, {
+    int qn = 120,
+  }) async {
+    var header = await _getVodHeader();
     try {
-      var header = await _getVodHeader();
-      var playurl = await HttpClient.instance.getJson(
+      var dashRes = await HttpClient.instance.getJson(
+        "https://api.bilibili.com/x/player/playurl",
+        queryParameters: {
+          "bvid": videoId,
+          "cid": cid,
+          "fnval": 4048,
+          "qn": qn,
+        },
+        header: header,
+      );
+      var dash = dashRes["data"]?["dash"];
+      if (dash != null) {
+        var videoStreams = dash["video"] as List;
+        if (videoStreams.isNotEmpty) {
+          videoStreams.sort((a, b) => (b["bandwidth"] ?? 0).compareTo(a["bandwidth"] ?? 0));
+          var bestVideo = videoStreams.first;
+          var audioStreams = (dash["audio"] ?? []) as List;
+          String audioUrl = "";
+          if (audioStreams.isNotEmpty) {
+            audioStreams.sort((a, b) => (b["bandwidth"] ?? 0).compareTo(a["bandwidth"] ?? 0));
+            audioUrl = audioStreams.first["baseUrl"].toString();
+          }
+          return {
+            "url": bestVideo["baseUrl"].toString(),
+            "audioUrl": audioUrl,
+            "qn": int.tryParse(bestVideo["id"]?.toString() ?? "") ?? 0,
+            "bitRate": bestVideo["bandwidth"],
+            "headers": header,
+            "native": false,
+          };
+        }
+      }
+    } catch (e) {
+      CoreLog.error("[B站回放] 选集 DASH 异常: $e");
+    }
+
+    try {
+      var mp4 = await HttpClient.instance.getJson(
         "https://api.bilibili.com/x/player/playurl",
         queryParameters: {
           "bvid": videoId,
@@ -1019,22 +1065,27 @@ class BiliBiliSite implements LiveSite {
         },
         header: header,
       );
-      if (playurl["code"] == 0) {
-        if (playurl["data"]["durl"] != null) {
-          var durls = playurl["data"]["durl"] as List;
-          if (durls.isNotEmpty) return durls[0]["url"].toString();
-        } else if (playurl["data"]["dash"] != null) {
-          var videoStreams = playurl["data"]["dash"]["video"] as List;
-          if (videoStreams.isNotEmpty) {
-             videoStreams.sort((a, b) => (b["bandwidth"] ?? 0).compareTo(a["bandwidth"] ?? 0));
-             return videoStreams.first["baseUrl"].toString();
-          }
-        }
+      var durls = mp4["data"]?["durl"] as List?;
+      if (durls != null && durls.isNotEmpty) {
+        return {
+          "url": durls[0]["url"].toString(),
+          "audioUrl": "",
+          "qn": int.tryParse(mp4["data"]["quality"]?.toString() ?? "") ?? 0,
+          "bitRate": 0,
+          "headers": header,
+          "native": true,
+        };
       }
     } catch (e) {
-      CoreLog.error("[B站回放] 获取指定分P流异常: $e");
+      CoreLog.error("[B站回放] 选集 MP4 异常: $e");
     }
-    return "";
+    return null;
+  }
+
+  /// 兼容旧调用：只要地址
+  Future<String> getReplayUrlByCid(String videoId, String cid) async {
+    var stream = await getReplayStreamByCid(videoId, cid);
+    return stream?["url"]?.toString() ?? "";
   }
 
   @override
@@ -1083,6 +1134,7 @@ class BiliBiliSite implements LiveSite {
                 "bvid": videoId,
                 "qn": nativeQn,
                 "native": true,
+                "headers": header,
               },
             ));
           }
@@ -1125,6 +1177,8 @@ class BiliBiliSite implements LiveSite {
                   "pages": vodPages,
                   "bvid": videoId,
                   "qn": dashQn,
+                  // DASH 是音视频两条独立链接，播放侧要靠这两个头才能拉到 m4s
+                  "headers": header,
                 },
               ));
             }
