@@ -98,25 +98,8 @@ class FollowUserPage extends GetView<FollowUserController> {
             },
           ),
         ],
-        leading: Obx(
-          () => FollowService.instance.updating.value
-              ? const IconButton(
-                  onPressed: null,
-                  icon: SizedBox(
-                    width: 16,
-                    height: 16,
-                    child: CircularProgressIndicator(
-                      strokeWidth: 2,
-                    ),
-                  ),
-                )
-              : IconButton(
-                  onPressed: () {
-                    controller.refreshData();
-                  },
-                  icon: const Icon(Icons.refresh),
-                ),
-        ),
+        // 左上角不再放刷新按钮：本页下拉即可刷新（PageGridView 的 EasyRefresh），
+        // 两个入口重复，且按钮会占掉标题左侧的宽度。
       ),
       body: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,

@@ -45,6 +45,10 @@ class FollowService extends GetxService {
   /// 正在进行的这轮状态刷新（重复触发时复用同一个 future，不再并发开新的一轮）
   Future<void>? _statusUpdate;
 
+  /// 状态回写后的重排防抖：一轮刷新里可能连开几十个请求，
+  /// 每条都重排会让列表一直跳，攒 600ms 排一次就够
+  Timer? _sortDebounce;
+
   /// 本轮已排进队列的用户（按实例去重）/ 等待查询的队列
   final Set<FollowUser> _scheduledStatusUsers = Set<FollowUser>.identity();
   final List<FollowUser> _pendingStatusUsers = <FollowUser>[];
@@ -231,6 +235,7 @@ class FollowService extends GetxService {
         if (_pendingStatusUsers.isEmpty) filterData();
       }
     } finally {
+      _sortDebounce?.cancel();
       _pendingStatusUsers.clear();
       _scheduledStatusUsers.clear();
       _statusUpdate = null;
@@ -288,20 +293,40 @@ class FollowService extends GetxService {
       Log.logPrint(e);
       item.liveStatus.value = 0;
       item.liveStartTime = null;
+    } finally {
+      // 查到一条就攒一次重排，别等整队跑完（见 _scheduleSort）
+      _scheduleSort();
     }
   }
 
-  /// 置顶优先 -> 直播中优先 -> 其余保持原有顺序。
+  /// 一轮刷新途中就按已知状态重排。
+  /// 旧实现只在整队跑完之后 filterData() 一次：关注多的时候要等最后一条查完，
+  /// 期间已经确认在播的也不会往前排，看起来就是「排序没把已开播放到前面」。
+  void _scheduleSort() {
+    _sortDebounce?.cancel();
+    _sortDebounce = Timer(const Duration(milliseconds: 600), () {
+      // 收尾那一次由 _runStatusUpdate 的 finally 负责，这里只处理刷新途中
+      if (_statusUpdate == null) return;
+      filterData();
+    });
+  }
+
+  /// 直播中优先 -> 同状态内置顶优先 -> 其余保持原有顺序。
+  /// 旧实现是「置顶优先 -> 直播中」，一个置顶的离线频道会一直压在正在播的
+  /// 上面，看着就像排序没生效；关注页要的是「谁在播谁靠前」，所以把直播状态
+  /// 提到第一关键字，置顶只决定同一组里的先后。
   /// List.sort 本身不稳定，同状态的用户每次刷新都会自己乱跳，这里用原始下标兜底。
   List<FollowUser> _sortedFollowUsers(Iterable<FollowUser> users) {
     final indexed = users.toList().asMap().entries.toList();
     indexed.sort((a, b) {
+      // 2=直播中，1=未开播，0=未知（还没查到）：未知跟未开播同一组，
+      // 这样刷新途中已知的直播中往上浮，其余保持原位，不会来回跳。
+      final aRank = a.value.liveStatus.value == 2 ? 0 : 1;
+      final bRank = b.value.liveStatus.value == 2 ? 0 : 1;
+      if (aRank != bRank) return aRank.compareTo(bRank);
       if (a.value.isPinned != b.value.isPinned) {
         return a.value.isPinned ? -1 : 1;
       }
-      final status =
-          b.value.liveStatus.value.compareTo(a.value.liveStatus.value);
-      if (status != 0) return status;
       return a.key.compareTo(b.key);
     });
     return indexed.map((entry) => entry.value).toList();
@@ -500,6 +525,7 @@ class FollowService extends GetxService {
 
   @override
   void onClose() {
+    _sortDebounce?.cancel();
     updateTimer?.cancel();
     subscription?.cancel();
     super.onClose();
