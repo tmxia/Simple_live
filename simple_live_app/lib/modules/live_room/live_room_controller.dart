@@ -604,7 +604,9 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
         Future.delayed(const Duration(milliseconds: 500), () async {
           try {
             await (player.platform as NativePlayer).command(["audio-add", audioUrl]);
-            Log.d("成功将分离的音频流合并到 1080P 视频中");
+            // 只有 DASH 需要外挂音轨；原生 MP4 没有 audioUrl，走不到这里。
+            // 别在这句里写死「1080P」：真实档位以 quality.quality 为准。
+            Log.d("DASH 分轨：已把音频轨挂到 ${quality.quality}");
           } catch (e) {
             Log.e("合并音频失败: $e", StackTrace.current);
           }

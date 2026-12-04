@@ -444,6 +444,24 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     currentLineIndex = 0;
     currentLineInfo.value = "默认线路";
     setPlayer(); 
+    _attachDashAudio(quality, qData);
+  }
+
+  /// B站 DASH 档只有视频轨，音频是单独一条。TV 原来直接把 audioUrl 丢掉，
+  /// 一切到 DASH 档就是无声；这里和手机端一样用 mpv 的 audio-add 挂上去。
+  /// 原生 MP4 档没有 audioUrl，不会走到这里。
+  void _attachDashAudio(LivePlayQuality quality, Map qData) {
+    var audioUrl = qData["audioUrl"]?.toString();
+    if (audioUrl == null || audioUrl.isEmpty) return;
+    if (player.platform is! NativePlayer) return;
+    Future.delayed(const Duration(milliseconds: 600), () async {
+      try {
+        await (player.platform as NativePlayer).command(["audio-add", audioUrl]);
+        Log.d("DASH 分轨：已把音频轨挂到 ${quality.quality}");
+      } catch (e) {
+        Log.e("合并音频失败: $e", StackTrace.current);
+      }
+    });
   }
 
   Future<void> changeVodPage(int index) async {

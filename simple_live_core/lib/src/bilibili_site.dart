@@ -947,19 +947,77 @@ class BiliBiliSite implements LiveSite {
     return "${m.toString().padLeft(2, '0')}:${s.toString().padLeft(2, '0')}";
   }
 
+  /// 回放（普通投稿）走 www.bilibili.com 的 player 接口，必须带账号 cookie。
+  ///
+  /// 只给 referer + UA 时 playurl 是匿名态：1080P 只出现在 accept_quality 里，
+  /// 实际下发的最高档是 720P（qn=64），于是只能退回「DASH 视频轨 + 外挂音轨」，
+  /// 看着是 1080P、实际是 720P 拼出来的。登录态下带上 cookie 才会真下发 1080P。
+  Future<Map<String, dynamic>> _getVodHeader() async {
+    var liveHeader = await getHeader();
+    return {
+      "user-agent": kDefaultUserAgent,
+      "referer": "https://www.bilibili.com/",
+      "cookie": _canonicalCookie(liveHeader["cookie"]?.toString() ?? ""),
+    };
+  }
+
+  /// www 侧接口对 cookie 串格式很挑：实测 `;` 后不带空格、或结尾多一个 `;`
+  /// 都会直接被判 412 风控（直播域名则两种写法都收）。这里统一成
+  /// `k=v; k=v`（分隔符后一个空格、结尾不带分号）再发。
+  static String _canonicalCookie(String raw) {
+    return raw
+        .split(";")
+        .map((e) => e.trim())
+        .where((e) => e.isNotEmpty && e.contains("="))
+        .join("; ");
+  }
+
+  /// 接口真实下发的 qn → 显示名。
+  ///
+  /// 档位名必须按返回的 qn 走：未登录时 playurl 只给 64，写死「1080P」
+  /// 就会把 720P 冒充成 1080P（这正是之前那句「合并到 1080P 视频中」的来源）。
+  static String replayQualityName(int qn) {
+    switch (qn) {
+      case 127:
+        return "8K 超高清";
+      case 126:
+        return "杜比视界";
+      case 125:
+        return "HDR 真彩";
+      case 120:
+        return "4K 超清";
+      case 116:
+        return "1080P 60帧";
+      case 112:
+        return "1080P+";
+      case 80:
+        return "1080P 高清";
+      case 74:
+        return "720P 60帧";
+      case 64:
+        return "720P 高清";
+      case 32:
+        return "480P 标清";
+      case 16:
+        return "360P 流畅";
+      default:
+        return "画质 ($qn)";
+    }
+  }
+
   /// 回放地址（不属于 LiveSite 接口，由两端回放逻辑直接调用）
   Future<String> getReplayUrlByCid(String videoId, String cid) async {
     try {
+      var header = await _getVodHeader();
       var playurl = await HttpClient.instance.getJson(
         "https://api.bilibili.com/x/player/playurl",
         queryParameters: {
-          "bvid": videoId, 
-          "cid": cid, 
-          "fnval": 1, 
-          "qn": 80, 
-          "platform": "html5"
+          "bvid": videoId,
+          "cid": cid,
+          "fnval": 1,
+          "qn": 80,
         },
-        header: {"referer": "https://www.bilibili.com/", "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"},
+        header: header,
       );
       if (playurl["code"] == 0) {
         if (playurl["data"]["durl"] != null) {
@@ -982,10 +1040,11 @@ class BiliBiliSite implements LiveSite {
   @override
   Future<List<LivePlayQuality>> getReplayQualities({required String videoId}) async {
     try {
+      var header = await _getVodHeader();
       var pagelist = await HttpClient.instance.getJson(
         "https://api.bilibili.com/x/player/pagelist",
         queryParameters: {"bvid": videoId},
-        header: {"referer": "https://www.bilibili.com/", "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"},
+        header: header,
       );
       if (pagelist["code"] != 0 || (pagelist["data"] as List).isEmpty) {
         CoreLog.error("[B站回放] 获取 cid 失败");
@@ -1000,77 +1059,82 @@ class BiliBiliSite implements LiveSite {
 
       var cid = pagelist["data"][0]["cid"];
 
-      // 核心修复：fnval=17 同时请求 MP4(durl) 和 DASH，并请求 1080P
-      var playurl = await HttpClient.instance.getJson(
-        "https://api.bilibili.com/x/player/playurl",
-        queryParameters: {
-          "bvid": videoId, 
-          "cid": cid, 
-          "fnval": 17, 
-          "qn": 80,
-          "try_look": 1,
-        },
-        header: {
-          "referer": "https://www.bilibili.com/", 
-          "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-        },
-      );
-
-      if (playurl["code"] != 0) {
-        CoreLog.error("[B站回放] 获取播放流失败");
-        return [];
-      }
-
       List<LivePlayQuality> qualities = [];
-      String getQnName(int qn) {
-        switch (qn) {
-          case 80: return "1080P 高清";
-          case 64: return "720P 高清";
-          case 32: return "480P";
-          default: return "画质 ($qn)";
-        }
-      }
+      int nativeQn = 0;
 
-      // 1. 解析 MP4 (durl)，这个带声音
-      if (playurl["data"]["durl"] != null) {
-        var durls = playurl["data"]["durl"] as List;
-        if (durls.isNotEmpty) {
-          int qnCode = playurl["data"]["quality"] ?? 64;
-          qualities.add(LivePlayQuality(
-            quality: getQnName(qnCode) + " (MP4)",
-            data: {"url": durls[0]["url"].toString(), "bitRate": 0, "pages": vodPages, "bvid": videoId},
-          ));
-        }
-      }
-
-      // 2. 解析 DASH (视频和音频分离)
-      if (playurl["data"]["dash"] != null) {
-        var videoStreams = playurl["data"]["dash"]["video"] as List;
-        var audioStreams = playurl["data"]["dash"]["audio"] as List;
-        
-        if (videoStreams.isNotEmpty) {
-          videoStreams.sort((a, b) => (b["bandwidth"] ?? 0).compareTo(a["bandwidth"] ?? 0));
-          var bestVideo = videoStreams.first;
-          String audioUrl = "";
-          if (audioStreams.isNotEmpty) {
-            audioStreams.sort((a, b) => (b["bandwidth"] ?? 0).compareTo(a["bandwidth"] ?? 0));
-            audioUrl = audioStreams.first["baseUrl"].toString();
+      // 1. 原生 MP4：fnval=1 的 durl 是音视频一体的单文件。
+      //    以账号 cookie 请求时 qn=80 会真给 1080P，播放侧不需要再拼外挂音轨。
+      try {
+        var mp4 = await HttpClient.instance.getJson(
+          "https://api.bilibili.com/x/player/playurl",
+          queryParameters: {"bvid": videoId, "cid": cid, "fnval": 1, "qn": 80},
+          header: header,
+        );
+        if (mp4["code"] == 0) {
+          var durls = mp4["data"]?["durl"] as List?;
+          if (durls != null && durls.isNotEmpty) {
+            nativeQn = int.tryParse(mp4["data"]["quality"]?.toString() ?? "") ?? 0;
+            qualities.add(LivePlayQuality(
+              quality: "${replayQualityName(nativeQn)} (MP4)",
+              data: {
+                "url": durls[0]["url"].toString(),
+                "bitRate": 0,
+                "pages": vodPages,
+                "bvid": videoId,
+                "qn": nativeQn,
+                "native": true,
+              },
+            ));
           }
-
-          qualities.add(LivePlayQuality(
-            quality: getQnName(bestVideo["id"] ?? 80) + " (DASH)",
-            data: {
-              "url": bestVideo["baseUrl"].toString(), 
-              "audioUrl": audioUrl, 
-              "bitRate": bestVideo["bandwidth"], 
-              "pages": vodPages, 
-              "bvid": videoId
-            },
-          ));
+        } else {
+          CoreLog.d("[B站回放] 原生 MP4 未下发 | code=${mp4["code"]}");
         }
+      } catch (e) {
+        CoreLog.error("[B站回放] 原生 MP4 请求异常: $e");
       }
 
-      CoreLog.d("[B站回放] 解析到 ${qualities.length} 个播放地址");
+      // 2. DASH：1080P+ / 4K / HDR 只有 DASH 有，音视频天生分轨，
+      //    播放侧用外挂音轨拼。只有确实高于原生 MP4 档位时才追加，
+      //    否则会出现两个同名档位。
+      try {
+        var dashRes = await HttpClient.instance.getJson(
+          "https://api.bilibili.com/x/player/playurl",
+          queryParameters: {"bvid": videoId, "cid": cid, "fnval": 4048, "qn": 120},
+          header: header,
+        );
+        var dash = dashRes["data"]?["dash"];
+        if (dash != null) {
+          var videoStreams = dash["video"] as List;
+          var audioStreams = (dash["audio"] ?? []) as List;
+          if (videoStreams.isNotEmpty) {
+            videoStreams.sort((a, b) => (b["bandwidth"] ?? 0).compareTo(a["bandwidth"] ?? 0));
+            var bestVideo = videoStreams.first;
+            var dashQn = int.tryParse(bestVideo["id"]?.toString() ?? "") ?? 0;
+            if (dashQn > nativeQn) {
+              String audioUrl = "";
+              if (audioStreams.isNotEmpty) {
+                audioStreams.sort((a, b) => (b["bandwidth"] ?? 0).compareTo(a["bandwidth"] ?? 0));
+                audioUrl = audioStreams.first["baseUrl"].toString();
+              }
+              qualities.add(LivePlayQuality(
+                quality: "${replayQualityName(dashQn)} (DASH)",
+                data: {
+                  "url": bestVideo["baseUrl"].toString(),
+                  "audioUrl": audioUrl,
+                  "bitRate": bestVideo["bandwidth"],
+                  "pages": vodPages,
+                  "bvid": videoId,
+                  "qn": dashQn,
+                },
+              ));
+            }
+          }
+        }
+      } catch (e) {
+        CoreLog.error("[B站回放] DASH 请求异常: $e");
+      }
+
+      CoreLog.d("[B站回放] 解析到 ${qualities.length} 个播放地址 | 原生档 qn=$nativeQn");
       return qualities;
     } catch (e) {
       CoreLog.error("[B站回放] 获取播放流异常: $e");
