@@ -86,6 +86,13 @@ dev_dependencies:
   flutter_test:
     sdk: flutter
 
+# Android 端视频纹理改回 SurfaceTexture（兼容模式 vo=mediacodec_embed 需要
+# MediaCodec 直出的 Surface，海思 OMX 不接受 Flutter 2.x 的 SurfaceProducer/ImageReader）。
+# 改动只在 packages/media_kit_video/android 的 VideoOutput.java，Dart 侧与上游一致。
+dependency_overrides:
+  media_kit_video:
+    path: packages/media_kit_video
+
 flutter_launcher_icons:
   android: true
   ios: true

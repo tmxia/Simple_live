@@ -105,16 +105,18 @@ mixin PlayerMixin {
 
   /// 兼容模式（vo=mediacodec_embed）必须先有 Surface 才能开解码器。
   ///
-  /// 根因：移动端用的 media_kit_video 2.x 把安卓侧换成了 TextureRegistry
-  /// .SurfaceProducer，Surface 要等 Dart 调 `VideoOutputManager.SetSurfaceSize`
-  /// 才真正创建；而 Dart 只会在「收到第一帧视频参数」时去调它。embed 通道又
-  /// 只认 hwdec=mediacodec —— 没有 Surface 就解不出第一帧。环形依赖，破了就是
-  /// 「音频在走、分辨率/帧率/编码全是 -」的黑屏。
-  /// TV 端还停在 media_kit_video 1.3.1：那里的 Surface(SurfaceTexture) 在
-  /// VideoOutput 创建时就存在，wid 立刻写进 mpv，所以同一份配置在 TV 上一直是好的。
+  /// 这里在开流前用同一个平台通道把 Surface 先按首帧尺寸建出来；之后真实视频
+  /// 参数到了，包内逻辑照旧重新 SetSurfaceSize 调整尺寸。
   ///
-  /// 这里在开流前用同一个平台通道把 Surface 先按首帧尺寸建出来，等于补回
-  /// 1.3.1 的行为；之后真实视频参数到了，包内逻辑照旧重新 SetSurfaceSize 调整尺寸。
+  /// 两点已经在真机上核实（Mate 60 / 海思 kirin9000s 的日志）：
+  /// 1. 以前 Surface 要等第一帧参数才建，而 embed 没 Surface 就出不了第一帧，
+  ///    环形依赖 →「音频在走、分辨率/帧率/编码全是 -」。预建就是为了解开它。
+  /// 2. 解开之后还有第二层：海思的 `OMX.hisi.video.decoder.avc` 带着
+  ///    SurfaceProducer(ImageReader) 那块 Surface 时，MediaCodec.start() 直接抛
+  ///    IllegalArgumentException("start failed")，解码器压根起不来。所以仓库内
+  ///    对 media_kit_video 打了一个小补丁（packages/media_kit_video），把安卓侧
+  ///    纹理换回 TextureRegistry.SurfaceTextureEntry —— 也就是 ExoPlayer 在华为
+  ///    上一直走的那条老路。这段预建逻辑在两种 Surface 下都成立，不需要跟着改。
   Future<void> prepareCompatSurface() async {
     if (!AppSettingsController.instance.playerCompatMode.value ||
         compatUnavailable ||
