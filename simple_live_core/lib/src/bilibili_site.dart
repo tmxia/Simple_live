@@ -1126,7 +1126,9 @@ class BiliBiliSite implements LiveSite {
           if (durls != null && durls.isNotEmpty) {
             nativeQn = int.tryParse(mp4["data"]["quality"]?.toString() ?? "") ?? 0;
             qualities.add(LivePlayQuality(
-              quality: "${replayQualityName(nativeQn)} (MP4)",
+              // 档位名只给画质本身："(MP4)/(DASH)" 是容器/取流方式，
+              // 用户选的是清晰度，不该让两个技术名词出现在清晰度列表里
+              quality: replayQualityName(nativeQn),
               data: {
                 "url": durls[0]["url"].toString(),
                 "bitRate": 0,
@@ -1169,7 +1171,7 @@ class BiliBiliSite implements LiveSite {
                 audioUrl = audioStreams.first["baseUrl"].toString();
               }
               qualities.add(LivePlayQuality(
-                quality: "${replayQualityName(dashQn)} (DASH)",
+                quality: replayQualityName(dashQn),
                 data: {
                   "url": bestVideo["baseUrl"].toString(),
                   "audioUrl": audioUrl,

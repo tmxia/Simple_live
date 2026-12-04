@@ -104,6 +104,11 @@ mixin PlayerMixin {
     await applyStreamTuning(urls);
   }
 
+  /// 兼容模式在这台机型上确认出不了画面后置位：本次会话不再走 embed 通道。
+  /// 播放器被硬重建时 _createVideoController 会重跑，没有这个标记就会
+  /// 又按用户设置建回 mediacodec_embed，再黑一次。
+  bool compatUnavailable = false;
+
   /// 视频控制器
   late var videoController = _createVideoController();
 
@@ -115,10 +120,18 @@ mixin PlayerMixin {
               vo: AppSettingsController.instance.videoOutputDriver.value,
               hwdec: AppSettingsController.instance.videoHardwareDecoder.value,
             )
-          : AppSettingsController.instance.playerCompatMode.value
+          : AppSettingsController.instance.playerCompatMode.value &&
+                  !compatUnavailable
+              // 兼容模式 = vo=mediacodec_embed：解码器解出的帧直接贴 Surface。
+              // 参数与 TV 端保持一致（TV 是这条通道的已验证形态）：显式关掉
+              // 「等视频参数出来再挂 Surface」，并给一个确定的首帧尺寸，
+              // 否则万一起不来就是「有声音、没画面、HUD 全是 -」。
               ? const VideoControllerConfiguration(
                   vo: 'mediacodec_embed',
                   hwdec: 'mediacodec',
+                  androidAttachSurfaceAfterVideoParameters: false,
+                  width: 1920,
+                  height: 1080,
                 )
               : VideoControllerConfiguration(
                   enableHardwareAcceleration:
@@ -854,6 +867,10 @@ class PlayerController extends BaseController
           
           player = _createPlayer();
           videoController = _createVideoController();
+          // Video 组件是用 controller.videoController 构建的，换实例必须让
+          // 构建树重跑一次：只调 update() 时新控制器不会挂到界面上，
+          // 表现就是「重建说成功了，但画面一直黑」
+          videoRefreshTick.value++;
           
           initStream();
           player.setVolume(AppSettingsController.instance.playerVolume.value);

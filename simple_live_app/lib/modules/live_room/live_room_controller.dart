@@ -615,6 +615,7 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     var audioUrl = qData["audioUrl"]?.toString();
     if (audioUrl == null || audioUrl.isEmpty) return;
     if (player.platform is! NativePlayer) return;
+    _lastVodAudioUrl = audioUrl;
     final pp = player.platform as NativePlayer;
 
     final headers = <String, String>{...?playHeaders};
@@ -684,6 +685,91 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     _pictureGuard.opened();
 
     await player.open(Playlist(mediaList));
+    _armCompatCheck(isVod.value ? "回放" : "直播");
+  }
+
+  /// 兼容模式（vo=mediacodec_embed）是否可能生效
+  bool get _inCompatMode =>
+      !AppSettingsController.instance.customPlayerOutput.value &&
+      AppSettingsController.instance.playerCompatMode.value &&
+      !compatUnavailable;
+
+  /// 兼容模式的黑屏守卫。
+  ///
+  /// embed 通道要么整条链路成立，要么静默失败：mpv 只抛一句
+  /// "Could not open codec"，而 mediaError 里这句历来是被忽略的，界面就停在
+  /// 「有声音、没画面、HUD 分辨率/帧率/编码全是 -」。所以开流后主动查视频参数，
+  /// 拿不到就切回普通渲染重开，绝不停在黑屏上。
+  void _armCompatCheck(String scene) {
+    _compatCheckTimer?.cancel();
+    _compatChecks = 0;
+    if (!_inCompatMode || _disposed) {
+      return;
+    }
+    _compatCheckTimer =
+        Timer(const Duration(seconds: 6), () => _checkCompatPicture(scene));
+  }
+
+  Future<void> _checkCompatPicture(String scene) async {
+    if (_disposed || !_inCompatMode) {
+      return;
+    }
+    final width = player.state.width ?? 0;
+    final height = player.state.height ?? 0;
+    if (width > 0 && height > 0) {
+      return;
+    }
+    // 音频都没起来说明可能只是加载慢（HLS 首包、跨境线路），再看一轮
+    final hasAudio =
+        (player.state.audioBitrate ?? 0) > 0 || player.state.playing;
+    if (!hasAudio && _compatChecks < 2) {
+      _compatChecks++;
+      _compatCheckTimer = Timer(
+          const Duration(seconds: 6), () => _checkCompatPicture(scene));
+      return;
+    }
+    await _recoverFromCompatMode(
+        "$scene：6 秒后仍无视频参数（w=$width h=$height，音频${hasAudio ? "在播" : "未起"}）");
+  }
+
+  /// 兼容模式没出画面 → 换回 vo=gpu + mediacodec-copy，并重开当前流。
+  /// 只改属性不重开没有用：mpv 的 VO 与解码器只在下一次开流时重建。
+  Future<void> _recoverFromCompatMode(String why) async {
+    if (_disposed || compatUnavailable) {
+      return;
+    }
+    compatUnavailable = true;
+    _compatCheckTimer?.cancel();
+    Log.w("兼容模式未出画面（$why），切回普通渲染重开");
+    try {
+      final pp = player.platform;
+      if (pp is NativePlayer) {
+        await pp.setProperty('vo', 'gpu');
+        await pp.setProperty(
+          'hwdec',
+          AppSettingsController.instance.hardwareDecode.value
+              ? 'mediacodec-copy'
+              : 'no',
+        );
+      }
+    } catch (e) {
+      Log.e("切回普通渲染失败: $e", StackTrace.current);
+    }
+    SmartDialog.showToast("这台机型不支持兼容模式，已切回普通渲染");
+    mediaErrorRetryCount = 0;
+    if (isVod.value) {
+      if (playUrls.isEmpty) {
+        return;
+      }
+      final media = Media(playUrls.first, httpHeaders: playHeaders);
+      await player.open(Playlist([media]));
+      final audio = _lastVodAudioUrl;
+      if (audio.isNotEmpty) {
+        await _attachReplayAudio("重开", {"audioUrl": audio});
+      }
+      return;
+    }
+    await initPlaylist();
   }
 
   
@@ -1043,6 +1129,13 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
 
   bool _disposed = false;
 
+  /// 兼容模式黑屏守卫（见 _armCompatCheck）
+  Timer? _compatCheckTimer;
+  int _compatChecks = 0;
+
+  /// 当前回放挂过的音轨地址：兼容模式救回重开时要重新挂一次
+  String _lastVodAudioUrl = "";
+
   /// 线路标识：只取 host + path。
   /// CDN 的鉴权参数每次取流都会变，直接比整条 URL 会把同一条线路当成新线路。
   String _lineIdentity(String url) {
@@ -1164,8 +1257,16 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     if (_disposed) {
       return;
     }
-    // 解码器/音频设备类错误重试没有意义，直接透出
-    if (error.contains('audio device') || error.contains('Could not open codec')) {
+    // 解码器/音频设备类错误重试没有意义，直接透出。
+    // 但「解码器打不开」在兼容模式下就是黑屏本身（embed 通道只认非 copy 的
+    // mediacodec），以前一律 return，界面就停在一张黑图上没有任何提示。
+    if (error.contains('Could not open codec')) {
+      if (_inCompatMode) {
+        await _recoverFromCompatMode("解码器打不开：$error");
+      }
+      return;
+    }
+    if (error.contains('audio device')) {
       return;
     }
     _cancelUrlRefresh();
@@ -1857,6 +1958,7 @@ ${error?.stackTrace}''');
     _liveDurationTimer?.cancel();
     _qualityWatcher?.stop();
     _disposed = true;
+    _compatCheckTimer?.cancel();
     _cancelUrlRefresh();
     _bufferingSubscription?.cancel();
     _pictureLogSubscription?.cancel();
