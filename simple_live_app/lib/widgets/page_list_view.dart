@@ -11,7 +11,7 @@ import 'package:get/get.dart';
 
 typedef IndexedWidgetBuilder = Widget Function(BuildContext context, int index);
 
-class PageListView extends StatelessWidget {
+class PageListView extends StatefulWidget {
   final BasePageController pageController;
   final IndexedWidgetBuilder itemBuilder;
   final IndexedWidgetBuilder? separatorBuilder;
@@ -33,7 +33,30 @@ class PageListView extends StatelessWidget {
   }) : super(key: key);
 
   @override
+  State<PageListView> createState() => _PageListViewState();
+}
+
+class _PageListViewState extends State<PageListView> {
+  @override
+  void initState() {
+    super.initState();
+    if (widget.firstRefresh) {
+      // 不用 EasyRefresh 的 firstRefresh：它在首轮刷新结束时无条件 jumpTo(0)，
+      // 用户在这期间已经滑动列表的话会被硬拽回顶部。这里改成首帧后主动触发
+      // 一次刷新，行为一致但没有那次回顶。
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        widget.pageController.easyRefreshController.callRefresh();
+      });
+    }
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final pageController = widget.pageController;
+    final itemBuilder = widget.itemBuilder;
+    final separatorBuilder = widget.separatorBuilder;
+    final padding = widget.padding;
     return Obx(
       () => Stack(
         children: [
@@ -46,7 +69,7 @@ class PageListView extends StatelessWidget {
             ),
             scrollController: pageController.scrollController,
             controller: pageController.easyRefreshController,
-            firstRefresh: firstRefresh,
+            firstRefresh: false,
             onLoad: pageController.loadData,
             onRefresh: pageController.refreshData,
             child: ListView.separated(
@@ -88,7 +111,7 @@ class PageListView extends StatelessWidget {
                   pageController.canLoadMore.value &&
                   !pageController.pageLoadding.value &&
                   !pageController.pageEmpty.value &&
-                  showPCRefreshButton,
+                  widget.showPCRefreshButton,
               child: Center(
                 child: IconButton(
                   style: IconButton.styleFrom(
@@ -110,7 +133,8 @@ class PageListView extends StatelessWidget {
             ),
           ),
           Offstage(
-            offstage: !(showPageLoadding && pageController.pageLoadding.value),
+            offstage: !(widget.showPageLoadding &&
+                pageController.pageLoadding.value),
             child: const AppLoaddingWidget(),
           ),
           Offstage(

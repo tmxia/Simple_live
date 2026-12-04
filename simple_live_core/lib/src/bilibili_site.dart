@@ -151,9 +151,120 @@ class BiliBiliSite implements LiveSite {
     return categories;
   }
 
+  /// 分区/推荐列表每页条数，同时用于请求参数和 hasMore 判定。
+  static const int kRoomListPageSize = 30;
+
+  /// 两个列表接口（`room/v3/area/getRoomList` 与旧的
+  /// `xlive/web-interface/v1/second/getList`、`.../getListByArea`）返回的房间
+  /// 字段同名，共用这段解析。
+  ///
+  /// 抽成静态纯函数有两个原因：一是字段缺失时不再 `NoSuchMethodError`，
+  /// 二是可以脱离网络在单测里核对解析结果。
+  static List<LiveRoomItem> parseRooms(dynamic list) {
+    var items = <LiveRoomItem>[];
+    if (list is! List) {
+      return items;
+    }
+    for (var item in list) {
+      if (item is! Map) {
+        continue;
+      }
+      var cover = item["cover"]?.toString() ?? "";
+      items.add(
+        LiveRoomItem(
+          roomId: item["roomid"]?.toString() ?? "",
+          title: item["title"]?.toString() ?? "",
+          // 封面缺失时不要拼成「@400w.jpg」这种无意义地址
+          cover: cover.isEmpty ? "" : "$cover@400w.jpg",
+          userName: item["uname"]?.toString() ?? "",
+          online: int.tryParse("${item["online"] ?? 0}") ?? 0,
+        ),
+      );
+    }
+    return items;
+  }
+
+  /// 根据 `count` 与页码算是否还有下一页；items 为空一律视为到底。
+  static bool hasMorePage(List<LiveRoomItem> items, Map data, int page) {
+    if (items.isEmpty) {
+      return false;
+    }
+    var total = int.tryParse("${data["count"] ?? ""}") ?? 0;
+    // count 缺失时退回「本页是满的就算还有」的保守判定
+    if (total <= 0) {
+      return items.length >= kRoomListPageSize;
+    }
+    return page * kRoomListPageSize < total;
+  }
+
   @override
   Future<LiveCategoryResult> getCategoryRooms(LiveSubCategory category,
       {int page = 1}) async {
+    // 主路径改为 room/v3/area/getRoomList：同一套 header 下，旧的
+    // `xlive/web-interface/v1/second/getList` 在部分网络环境会被 B 站风控
+    // 稳定拦截（code=-352、data=null），分区页表现为永远「获取失败」，
+    // 而新接口按 page 正常翻页（实测 50 页、150 条无跨页重复），
+    // 且返回 count 可直接判定 hasMore。
+    var data = await _getAreaRoomList(
+      parentAreaId: category.parentId,
+      areaId: category.id,
+      page: page,
+    );
+    if (data != null) {
+      var items = parseRooms(data["list"]);
+      return LiveCategoryResult(
+        hasMore: hasMorePage(items, data, page),
+        items: items,
+      );
+    }
+    // 新接口异常时回落到旧接口：旧接口在未被风控的网络环境仍可用，
+    // 保留它作为兜底，避免单点故障。
+    return await _getCategoryRoomsLegacy(category, page: page);
+  }
+
+  /// 调 `room/v3/area/getRoomList`，失败返回 null 交给调用方决定兜底。
+  ///
+  /// `parentAreaId`/`areaId` 同时传 "0" 即为全站列表（用于首页推荐）。
+  Future<Map?> _getAreaRoomList({
+    required String parentAreaId,
+    required String areaId,
+    required int page,
+  }) async {
+    try {
+      var result = await HttpClient.instance.getJson(
+        "https://api.live.bilibili.com/room/v3/area/getRoomList",
+        queryParameters: {
+          "platform": "web",
+          "parent_area_id": parentAreaId,
+          "area_id": areaId,
+          // 实测为空字符串时接口直接返回空列表，必须显式传 online
+          "sort_type": "online",
+          "page": "$page",
+          "page_size": "$kRoomListPageSize",
+        },
+        header: await getHeader(),
+      );
+      if (result["data"] is Map) {
+        return result["data"] as Map;
+      }
+      // 分区不存在时该接口返回 code=404 + data=[]，视为「没有房间」，
+      // 不要再回落到旧接口（旧接口在这种环境下只会给出误导性的 -352）。
+      if (result["data"] is List) {
+        return {"list": result["data"], "count": 0};
+      }
+      CoreLog.d(
+          "B站分区列表接口返回异常: code=${result["code"]} message=${result["message"]}");
+      return null;
+    } catch (e) {
+      CoreLog.error(e);
+      return null;
+    }
+  }
+
+  Future<LiveCategoryResult> _getCategoryRoomsLegacy(
+    LiveSubCategory category, {
+    required int page,
+  }) async {
     const baseUrl =
         "https://api.live.bilibili.com/xlive/web-interface/v1/second/getList";
 
@@ -185,18 +296,10 @@ class BiliBiliSite implements LiveSite {
     }
 
     var hasMore = result["data"]["has_more"] == 1;
-    var items = <LiveRoomItem>[];
-    for (var item in result["data"]["list"]) {
-      var roomItem = LiveRoomItem(
-        roomId: item["roomid"].toString(),
-        title: item["title"].toString(),
-        cover: "${item["cover"]}@400w.jpg",
-        userName: item["uname"].toString(),
-        online: int.tryParse(item["online"].toString()) ?? 0,
-      );
-      items.add(roomItem);
-    }
-    return LiveCategoryResult(hasMore: hasMore, items: items);
+    return LiveCategoryResult(
+      hasMore: hasMore,
+      items: parseRooms(result["data"]["list"]),
+    );
   }
 
   @override
@@ -310,6 +413,25 @@ class BiliBiliSite implements LiveSite {
 
   @override
   Future<LiveCategoryResult> getRecommendRooms({int page = 1}) async {
+    // 与分区列表同源问题：旧的 `second/getListByArea` 在风控环境下稳定 -352，
+    // 首页推荐整页不可用。parent/area 都传 0 即「全站按人气排序」，
+    // 语义与旧接口一致。
+    var data = await _getAreaRoomList(
+      parentAreaId: "0",
+      areaId: "0",
+      page: page,
+    );
+    if (data != null) {
+      var items = parseRooms(data["list"]);
+      return LiveCategoryResult(
+        hasMore: hasMorePage(items, data, page),
+        items: items,
+      );
+    }
+    return await _getRecommendRoomsLegacy(page: page);
+  }
+
+  Future<LiveCategoryResult> _getRecommendRoomsLegacy({required int page}) async {
     const baseUrl =
         "https://api.live.bilibili.com/xlive/web-interface/v1/second/getListByArea";
     var url = "$baseUrl?platform=web&sort=online&page_size=30&page=$page";
@@ -322,18 +444,14 @@ class BiliBiliSite implements LiveSite {
       header: await getHeader(),
     );
 
-    var hasMore = (result["data"]["list"] as List).isNotEmpty;
-    var items = <LiveRoomItem>[];
-    for (var item in result["data"]["list"]) {
-      var roomItem = LiveRoomItem(
-        roomId: item["roomid"].toString(),
-        title: item["title"].toString(),
-        cover: "${item["cover"]}@400w.jpg",
-        userName: item["uname"].toString(),
-        online: int.tryParse(item["online"].toString()) ?? 0,
-      );
-      items.add(roomItem);
+    // 旧接口被风控时 data 为 null，原实现直接下标会抛 NoSuchMethodError
+    if (result["data"] == null || result["data"]["list"] == null) {
+      var code = result["code"];
+      throw Exception("B站推荐数据获取失败(code:$code)，可能被限流，请稍后刷新重试");
     }
+
+    var items = parseRooms(result["data"]["list"]);
+    var hasMore = items.isNotEmpty && result["data"]["has_more"] != 0;
     return LiveCategoryResult(hasMore: hasMore, items: items);
   }
 

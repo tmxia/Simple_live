@@ -7,7 +7,7 @@ import 'package:flutter_staggered_grid_view/flutter_staggered_grid_view.dart';
 import 'package:flutter_easyrefresh/easy_refresh.dart';
 import 'package:get/get.dart';
 
-class PageGridView extends StatelessWidget {
+class PageGridView extends StatefulWidget {
   final BasePageController pageController;
   final IndexedWidgetBuilder itemBuilder;
   final EdgeInsets? padding;
@@ -33,7 +33,27 @@ class PageGridView extends StatelessWidget {
   }) : super(key: key);
 
   @override
+  State<PageGridView> createState() => _PageGridViewState();
+}
+
+class _PageGridViewState extends State<PageGridView> {
+  @override
+  void initState() {
+    super.initState();
+    if (widget.firstRefresh) {
+      // 不用 EasyRefresh 的 firstRefresh：它在首轮刷新结束时无条件 jumpTo(0)，
+      // 用户在这期间已经滑动列表的话会被硬拽回顶部。这里改成首帧后主动触发
+      // 一次刷新，行为一致但没有那次回顶。
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        widget.pageController.easyRefreshController.callRefresh();
+      });
+    }
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final pageController = widget.pageController;
     return Obx(
       () => Stack(
         children: [
@@ -41,20 +61,19 @@ class PageGridView extends StatelessWidget {
             header: MaterialHeader(
               completeDuration: const Duration(milliseconds: 400),
             ),
-            
             footer: null,
             onLoad: null,
             scrollController: pageController.scrollController,
             controller: pageController.easyRefreshController,
-            firstRefresh: firstRefresh,
+            firstRefresh: false,
             onRefresh: pageController.refreshData,
             child: MasonryGridView.count(
-              padding: padding,
+              padding: widget.padding,
               itemCount: pageController.list.length,
-              itemBuilder: itemBuilder,
-              crossAxisCount: crossAxisCount,
-              crossAxisSpacing: crossAxisSpacing,
-              mainAxisSpacing: mainAxisSpacing,
+              itemBuilder: widget.itemBuilder,
+              crossAxisCount: widget.crossAxisCount,
+              crossAxisSpacing: widget.crossAxisSpacing,
+              mainAxisSpacing: widget.mainAxisSpacing,
             ),
           ),
           Offstage(
@@ -64,7 +83,8 @@ class PageGridView extends StatelessWidget {
             ),
           ),
           Offstage(
-            offstage: !(showPageLoadding && pageController.pageLoadding.value),
+            offstage: !(widget.showPageLoadding &&
+                pageController.pageLoadding.value),
             child: const AppLoaddingWidget(),
           ),
           Offstage(

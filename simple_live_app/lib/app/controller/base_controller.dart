@@ -93,23 +93,48 @@ class BasePageController<T> extends BaseController {
     return null;
   }
 
+  /// 请求代次：每次发起请求 +1。请求返回时代次已变化，说明结果被更新的
+  /// 请求取代（典型场景：加载更多还没回来用户就下拉刷新），直接丢弃，
+  /// 避免旧结果把新列表追加/覆盖成脏数据。
+  int _requestRevision = 0;
+
+  /// 刷新中标记，防止下拉动画和页面初始化重复触发两次请求
+  bool _refreshing = false;
+
   Future refreshData() async {
-    currentPage = 1;
-    _seenKeys.clear();
-    list.value = [];
-    await loadData();
+    if (_refreshing) return;
+    _refreshing = true;
+    try {
+      currentPage = 1;
+      _seenKeys.clear();
+      // 这里不再先 list.value = []：下拉刷新时保留旧内容，等新数据回来再
+      // 整体替换，否则列表会瞬间全白再填回来（闪白）。
+      await _load(replace: true);
+    } finally {
+      _refreshing = false;
+    }
   }
 
   Future loadData() async {
-    try {
-      if (loadding) return;
-      loadding = true;
-      pageError.value = false;
-      pageEmpty.value = false;
-      notLogin.value = false;
-      pageLoadding.value = currentPage == 1;
+    if (loadding) return;
+    await _load(replace: false);
+  }
 
-      var result = await getData(currentPage, pageSize);
+  Future _load({required bool replace}) async {
+    final revision = ++_requestRevision;
+    final page = currentPage;
+    loadding = true;
+    pageError.value = false;
+    pageEmpty.value = false;
+    notLogin.value = false;
+    // 刷新时若列表还有内容就不盖整页 loading，避免遮住旧列表
+    pageLoadding.value = replace ? list.isEmpty : page == 1;
+
+    try {
+      var result = await getData(page, pageSize);
+
+      // 结果已过期（被更新的请求取代），不写任何状态
+      if (revision != _requestRevision) return;
 
       // 去重：只接受没出现过的条目，避免站点不支持翻页时把同一批数据反复追加
       var freshItems = <T>[];
@@ -118,27 +143,34 @@ class BasePageController<T> extends BaseController {
         if (key == null || _seenKeys.add(key)) freshItems.add(item);
       }
 
+      if (replace) {
+        if (freshItems.isEmpty && list.isNotEmpty) {
+          // 刷新拿到空结果：多半是站点临时失败，保留旧内容比清空更好
+          canLoadMore.value = false;
+          return;
+        }
+        list.assignAll(freshItems);
+      } else {
+        list.addAll(freshItems);
+      }
+
       if (freshItems.isNotEmpty) {
-        currentPage++;
+        currentPage = page + 1;
         canLoadMore.value = true;
         pageEmpty.value = false;
       } else {
         canLoadMore.value = false;
-        if (currentPage == 1) {
-          pageEmpty.value = true;
-        }
-      }
-      
-      if (currentPage == 1) {
-        list.value = freshItems;
-      } else {
-        list.addAll(freshItems);
+        pageEmpty.value = list.isEmpty;
       }
     } catch (e) {
-      handleError(e, showPageError: currentPage == 1);
+      if (revision != _requestRevision) return;
+      handleError(e, showPageError: page == 1);
     } finally {
-      loadding = false;
-      pageLoadding.value = false;
+      // 只有最新一次请求才有资格清掉 loading 状态
+      if (revision == _requestRevision) {
+        loadding = false;
+        pageLoadding.value = false;
+      }
     }
   }
 
