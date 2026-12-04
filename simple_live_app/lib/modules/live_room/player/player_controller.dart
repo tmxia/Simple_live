@@ -102,6 +102,53 @@ mixin PlayerMixin {
   Future<void> prepareStream(List<String> urls) async {
     await initializePlayer();
     await applyStreamTuning(urls);
+    await prepareCompatSurface();
+  }
+
+  /// 兼容模式（vo=mediacodec_embed）必须先有 Surface 才能开解码器。
+  ///
+  /// 根因：移动端用的 media_kit_video 2.x 把安卓侧换成了 TextureRegistry
+  /// .SurfaceProducer，Surface 要等 Dart 调 `VideoOutputManager.SetSurfaceSize`
+  /// 才真正创建；而 Dart 只会在「收到第一帧视频参数」时去调它。embed 通道又
+  /// 只认 hwdec=mediacodec —— 没有 Surface 就解不出第一帧。环形依赖，破了就是
+  /// 「音频在走、分辨率/帧率/编码全是 -」的黑屏。
+  /// TV 端还停在 media_kit_video 1.3.1：那里的 Surface(SurfaceTexture) 在
+  /// VideoOutput 创建时就存在，wid 立刻写进 mpv，所以同一份配置在 TV 上一直是好的。
+  ///
+  /// 这里在开流前用同一个平台通道把 Surface 先按首帧尺寸建出来，等于补回
+  /// 1.3.1 的行为；之后真实视频参数到了，包内逻辑照旧重新 SetSurfaceSize 调整尺寸。
+  Future<void> prepareCompatSurface() async {
+    if (!AppSettingsController.instance.playerCompatMode.value ||
+        compatUnavailable ||
+        AppSettingsController.instance.customPlayerOutput.value) {
+      return;
+    }
+    try {
+      // 触发 VideoController 创建（构造函数内部会异步执行 VideoOutputManager.Create）
+      final vc = videoController;
+      for (var i = 0; i < 50; i++) {
+        if (vc.notifier.value != null) {
+          break;
+        }
+        await Future.delayed(const Duration(milliseconds: 40));
+      }
+      if (vc.notifier.value == null) {
+        Log.w("兼容模式：VideoController 未就绪，跳过预建 Surface");
+        return;
+      }
+      final handle = await player.handle;
+      await const MethodChannel('com.alexmercerind/media_kit_video').invokeMethod(
+        'VideoOutputManager.SetSurfaceSize',
+        {
+          'handle': handle.toString(),
+          'width': '1920',
+          'height': '1080',
+        },
+      );
+      Log.d("兼容模式：已预建 Surface 1920x1080，embed 不等第一帧");
+    } catch (e) {
+      Log.e("兼容模式预建 Surface 失败: $e", StackTrace.current);
+    }
   }
 
   /// 兼容模式在这台机型上确认出不了画面后置位：本次会话不再走 embed 通道。

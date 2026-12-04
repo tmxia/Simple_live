@@ -694,12 +694,12 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
       AppSettingsController.instance.playerCompatMode.value &&
       !compatUnavailable;
 
-  /// 兼容模式的黑屏守卫。
+  /// 兼容模式的黑屏保险。
   ///
-  /// embed 通道要么整条链路成立，要么静默失败：mpv 只抛一句
-  /// "Could not open codec"，而 mediaError 里这句历来是被忽略的，界面就停在
-  /// 「有声音、没画面、HUD 分辨率/帧率/编码全是 -」。所以开流后主动查视频参数，
-  /// 拿不到就切回普通渲染重开，绝不停在黑屏上。
+  /// 主因（Surface 建得太晚）已经在 prepareCompatSurface 里拆掉；这里再留一道
+  /// 保险：embed 通道要么整条链路成立，要么静默失败——mpv 只抛一句
+  /// "Could not open codec"，而 mediaError 里这句历来是被忽略的。所以开流后
+  /// 主动查视频参数，仍拿不到就地切回普通渲染，绝不停在黑屏上。
   void _armCompatCheck(String scene) {
     _compatCheckTimer?.cancel();
     _compatChecks = 0;
@@ -732,29 +732,45 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
         "$scene：6 秒后仍无视频参数（w=$width h=$height，音频${hasAudio ? "在播" : "未起"}）");
   }
 
-  /// 兼容模式没出画面 → 换回 vo=gpu + mediacodec-copy，并重开当前流。
-  /// 只改属性不重开没有用：mpv 的 VO 与解码器只在下一次开流时重建。
+  /// 兼容模式没出画面时的兜底：就地换回 vo=gpu + mediacodec-copy。
+  ///
+  /// 只改属性不重开没有用：mpv 的 VO 与解码器只在下一次开流时重建，所以先
+  /// 就地在当前位置 seek 一下触发重建（不重取流、不重开音轨，画面最多黑一下，
+  /// 不会跳回起点）。4 秒还出不来画面，才退回「重开当前流」这条重手段。
   Future<void> _recoverFromCompatMode(String why) async {
     if (_disposed || compatUnavailable) {
       return;
     }
     compatUnavailable = true;
     _compatCheckTimer?.cancel();
-    Log.w("兼容模式未出画面（$why），切回普通渲染重开");
+    Log.w("兼容模式未出画面（$why），就地切回普通渲染");
     try {
       final pp = player.platform;
       if (pp is NativePlayer) {
-        await pp.setProperty('vo', 'gpu');
         await pp.setProperty(
           'hwdec',
           AppSettingsController.instance.hardwareDecode.value
               ? 'mediacodec-copy'
               : 'no',
         );
+        await pp.setProperty('vo', 'gpu');
+        await pp.setProperty('vid', 'auto');
+        await player.seek(player.state.position);
       }
     } catch (e) {
       Log.e("切回普通渲染失败: $e", StackTrace.current);
     }
+    for (var i = 0; i < 40; i++) {
+      if (_disposed) {
+        return;
+      }
+      if ((player.state.width ?? 0) > 0) {
+        Log.d("兼容模式已就地切回普通渲染，画面恢复");
+        return;
+      }
+      await Future.delayed(const Duration(milliseconds: 100));
+    }
+    Log.w("就地切回仍无画面，重开当前流");
     SmartDialog.showToast("这台机型不支持兼容模式，已切回普通渲染");
     mediaErrorRetryCount = 0;
     if (isVod.value) {
