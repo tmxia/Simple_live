@@ -26,8 +26,10 @@ class HomePage extends GetView<HomeController> {
 
   @override
   Widget build(BuildContext context) {
-    return AppScaffold(
-      child: Column(
+    return Focus(
+      onKeyEvent: _onKeyEvent,
+      child: AppScaffold(
+        child: Column(
         children: [
           AppStyle.vGap32,
           Row(
@@ -255,9 +257,23 @@ class HomePage extends GetView<HomeController> {
               ],
             ),
           ),
-        ],
+          ],
+        ),
       ),
     );
+  }
+
+  /// 遥控器菜单键（部分遥控把菜单键映射成 M）：在主页直接刷新「我的关注」，
+  /// 不用把焦点挪到「刷新」按钮上再按确认。按键沿焦点树冒泡：当前按钮不消费
+  /// 菜单键，事件会回到这一层处理。
+  KeyEventResult _onKeyEvent(FocusNode node, KeyEvent event) {
+    if (event is KeyDownEvent &&
+        (event.logicalKey == LogicalKeyboardKey.contextMenu ||
+            event.logicalKey == LogicalKeyboardKey.keyM)) {
+      FollowUserService.instance.refreshData();
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
   }
 
   void showManageDialog() {
