@@ -9,6 +9,8 @@ class HistoryController extends BasePageController<History> {
     if (page > 1) {
       return Future.value([]);
     }
+    // 观看记录一次全部列出，没有下一页
+    lastPageHasMore = false;
     return Future.value(DBService.instance.getHistores());
   }
 

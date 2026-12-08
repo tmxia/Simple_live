@@ -62,6 +62,11 @@ class BasePageController<T> extends BaseController {
   var canLoadMore = false.obs;
   var list = <T>[].obs;
 
+  /// 站点说这是最后一页时在 [getData] 里设成 false（每次读取前会恢复成 true）：
+  /// 这一页有内容也不再「加载更多」。只列一页的页面（关注、观看记录）可以一直设成 false，
+  /// 客户端就不会再白请求一次空页。
+  bool lastPageHasMore = true;
+
   /// 已出现过的条目，用于翻页去重。
   /// 有些站点忽略 page 参数（每次返回同一批），没有这层保护会在触底时反复请求同一页。
   final Set<String> _seenKeys = <String>{};
@@ -117,6 +122,8 @@ class BasePageController<T> extends BaseController {
 
   Future loadData() async {
     if (loadding) return;
+    // 已经读到最后一页：底部的自动加载、触底回调和桌面端的按钮都可能再叫一次
+    if (currentPage > 1 && !canLoadMore.value) return;
     await _load(replace: false);
   }
 
@@ -131,6 +138,8 @@ class BasePageController<T> extends BaseController {
     pageLoadding.value = replace ? list.isEmpty : page == 1;
 
     try {
+      // 每次读取前恢复成「还有下一页」，由 getData 按站点的说法改成 false
+      lastPageHasMore = true;
       var result = await getData(page, pageSize);
 
       // 结果已过期（被更新的请求取代），不写任何状态
@@ -156,7 +165,7 @@ class BasePageController<T> extends BaseController {
 
       if (freshItems.isNotEmpty) {
         currentPage = page + 1;
-        canLoadMore.value = true;
+        canLoadMore.value = lastPageHasMore;
         pageEmpty.value = false;
       } else {
         canLoadMore.value = false;

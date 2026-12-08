@@ -15,6 +15,19 @@ part 'douyu/douyu_quality.dart';
 part 'douyu/douyu_play.dart';
 part 'douyu/douyu_room.dart';
 
+/// 首页、分类第 [page] 页之后还有没有。
+/// 分类（mixList）的 pgcnt 是总页数（实测 2），可以直接比；
+/// 首页（apinc/allpage）的 pgcnt 实测恒为 0，这时这一页有直播间就当作还有，
+/// 由 App 读到空页为止（否则首页永远只有第一页，翻不出去）。
+bool douyuHasMore(dynamic data, int page) {
+  var pages = data is Map ? data['pgcnt'] : null;
+  if (pages is num && pages > 0) {
+    return page < pages;
+  }
+  var list = data is Map ? data['rl'] : null;
+  return list is List && list.isNotEmpty;
+}
+
 /// 斗鱼
 ///
 /// 这个站点的细节比别的站点多（整条 Cookie 鉴权、签名、档位迟到、CDN 排序），
@@ -128,8 +141,10 @@ class DouyuSite implements LiveSite, LatentQualitySite {
       );
       items.add(roomItem);
     }
-    var hasMore = page < result['data']['pgcnt'];
-    return LiveCategoryResult(hasMore: hasMore, items: items);
+    return LiveCategoryResult(
+      hasMore: douyuHasMore(result['data'], page),
+      items: items,
+    );
   }
 
   @override
@@ -252,8 +267,10 @@ class DouyuSite implements LiveSite, LatentQualitySite {
       );
       items.add(roomItem);
     }
-    var hasMore = page < result['data']['pgcnt'];
-    return LiveCategoryResult(hasMore: hasMore, items: items);
+    return LiveCategoryResult(
+      hasMore: douyuHasMore(result['data'], page),
+      items: items,
+    );
   }
 
   @override

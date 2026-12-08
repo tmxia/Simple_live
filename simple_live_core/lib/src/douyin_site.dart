@@ -452,7 +452,10 @@ class DouyinSite implements LiveSite {
     // 和「热门」保持一致的展示口径。
     final ordered = List<LiveRoomItem>.from(items)
       ..sort((a, b) => b.online.compareTo(a.online));
-    return LiveCategoryResult(hasMore: items.length >= 15, items: ordered);
+    // 分区接口没给「还有没有下一页」，也没核实过「一页不满 15 个」就是最后一页
+    // （原来写死 15，某页只返 12 个就会提前断掉）。改成这一页有房间就当还有，
+    // 由 App 读到空页为止；重复页会被 BasePageController 的去重挡掉，不会死循环。
+    return LiveCategoryResult(hasMore: items.isNotEmpty, items: ordered);
   }
 
   @override

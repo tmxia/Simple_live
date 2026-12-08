@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:simple_live_app/app/controller/base_controller.dart';
+import 'package:simple_live_app/widgets/auto_load_more.dart';
 import 'package:simple_live_app/widgets/status/app_empty_widget.dart';
 import 'package:simple_live_app/widgets/status/app_error_widget.dart';
 import 'package:simple_live_app/widgets/status/app_loadding_widget.dart';
@@ -20,6 +21,9 @@ class PageListView extends StatefulWidget {
   final Function()? onLoginSuccess;
   final bool showPageLoadding;
   final bool showPCRefreshButton;
+
+  /// 列表撑不满一屏时自动读下一页（见 [AutoLoadMore]）
+  final bool autoFill;
   const PageListView({
     required this.itemBuilder,
     required this.pageController,
@@ -27,6 +31,7 @@ class PageListView extends StatefulWidget {
     this.firstRefresh = false,
     this.showPageLoadding = false,
     this.showPCRefreshButton = true,
+    this.autoFill = true,
     this.separatorBuilder,
     this.onLoginSuccess,
     Key? key,
@@ -60,24 +65,28 @@ class _PageListViewState extends State<PageListView> {
     return Obx(
       () => Stack(
         children: [
-          EasyRefresh(
-            header: MaterialHeader(
-              completeDuration: const Duration(milliseconds: 400),
-            ),
-            footer: MaterialFooter(
-              completeDuration: const Duration(milliseconds: 400),
-            ),
-            scrollController: pageController.scrollController,
-            controller: pageController.easyRefreshController,
-            firstRefresh: false,
-            onLoad: pageController.loadData,
-            onRefresh: pageController.refreshData,
-            child: ListView.separated(
-              padding: padding,
-              itemCount: pageController.list.length,
-              itemBuilder: itemBuilder,
-              separatorBuilder:
-                  separatorBuilder ?? (context, i) => const SizedBox(),
+          AutoLoadMore(
+            controller: pageController,
+            fill: widget.autoFill,
+            child: EasyRefresh(
+              header: MaterialHeader(
+                completeDuration: const Duration(milliseconds: 400),
+              ),
+              footer: MaterialFooter(
+                completeDuration: const Duration(milliseconds: 400),
+              ),
+              scrollController: pageController.scrollController,
+              controller: pageController.easyRefreshController,
+              firstRefresh: false,
+              onLoad: pageController.loadData,
+              onRefresh: pageController.refreshData,
+              child: ListView.separated(
+                padding: padding,
+                itemCount: pageController.list.length,
+                itemBuilder: itemBuilder,
+                separatorBuilder:
+                    separatorBuilder ?? (context, i) => const SizedBox(),
+              ),
             ),
           ),
           Positioned(

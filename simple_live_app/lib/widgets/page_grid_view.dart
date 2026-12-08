@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:simple_live_app/app/controller/base_controller.dart';
+import 'package:simple_live_app/widgets/auto_load_more.dart';
 import 'package:simple_live_app/widgets/status/app_empty_widget.dart';
 import 'package:simple_live_app/widgets/status/app_error_widget.dart';
 import 'package:simple_live_app/widgets/status/app_loadding_widget.dart';
@@ -18,6 +19,9 @@ class PageGridView extends StatefulWidget {
   final int crossAxisCount;
   final bool showPCRefreshButton;
 
+  /// 列表撑不满一屏时自动读下一页（见 [AutoLoadMore]）
+  final bool autoFill;
+
   const PageGridView({
     required this.itemBuilder,
     required this.pageController,
@@ -28,6 +32,7 @@ class PageGridView extends StatefulWidget {
     this.crossAxisSpacing = 0.0,
     this.mainAxisSpacing = 0.0,
     this.showPCRefreshButton = true,
+    this.autoFill = true,
     required this.crossAxisCount,
     Key? key,
   }) : super(key: key);
@@ -57,23 +62,27 @@ class _PageGridViewState extends State<PageGridView> {
     return Obx(
       () => Stack(
         children: [
-          EasyRefresh(
-            header: MaterialHeader(
-              completeDuration: const Duration(milliseconds: 400),
-            ),
-            footer: null,
-            onLoad: null,
-            scrollController: pageController.scrollController,
-            controller: pageController.easyRefreshController,
-            firstRefresh: false,
-            onRefresh: pageController.refreshData,
-            child: MasonryGridView.count(
-              padding: widget.padding,
-              itemCount: pageController.list.length,
-              itemBuilder: widget.itemBuilder,
-              crossAxisCount: widget.crossAxisCount,
-              crossAxisSpacing: widget.crossAxisSpacing,
-              mainAxisSpacing: widget.mainAxisSpacing,
+          AutoLoadMore(
+            controller: pageController,
+            fill: widget.autoFill,
+            child: EasyRefresh(
+              header: MaterialHeader(
+                completeDuration: const Duration(milliseconds: 400),
+              ),
+              footer: null,
+              onLoad: null,
+              scrollController: pageController.scrollController,
+              controller: pageController.easyRefreshController,
+              firstRefresh: false,
+              onRefresh: pageController.refreshData,
+              child: MasonryGridView.count(
+                padding: widget.padding,
+                itemCount: pageController.list.length,
+                itemBuilder: widget.itemBuilder,
+                crossAxisCount: widget.crossAxisCount,
+                crossAxisSpacing: widget.crossAxisSpacing,
+                mainAxisSpacing: widget.mainAxisSpacing,
+              ),
             ),
           ),
           Offstage(
