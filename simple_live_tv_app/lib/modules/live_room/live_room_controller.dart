@@ -358,6 +358,8 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     }
     playUrls.value = playUrl.urls;
     playHeaders = playUrl.headers;
+    _urlFetchedAt = DateTime.now();
+    _failedLines.clear();
     // 恢复该站点上次使用的线路（两端各自记忆，互不影响）
     var lastLine = PlayerMemory.instance.lastLine(site.id);
     currentLineIndex = lastLine < playUrl.urls.length ? lastLine : 0;
@@ -372,14 +374,30 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     setPlayer();
   }
 
-  void changePlayLine(int index) {
+  /// [auto] 为 true 表示程序自己换的线路（断流、卡死恢复），不是用户点的：
+  /// 不清失败记录，也不清零卡死恢复计数，否则会一直「卡住 → 换线 → 计数归零」转圈。
+  void changePlayLine(int index, {bool auto = false}) {
     currentLineIndex = index;
     PlayerMemory.instance.setLastLine(site.id, index);
-    
+    if (!auto && index >= 0 && index < playUrls.length) {
+      _failedLines.remove(LiveLinePicker.identity(playUrls[index]));
+    }
+
     mediaErrorRetryCount = 0;
     _endRecoveries = 0;
-    _resetStallState();
+    _resetStallState(keepRecoveries: auto);
     setPlayer();
+  }
+
+  /// 从 [from] 往后挑一条「这一轮还没失败过、也没过期」的线路；-1 表示该重新取流
+  int _pickNextLine({required int from}) {
+    return LiveLinePicker.pick(
+      urls: playUrls,
+      failed: _failedLines,
+      from: from,
+      siteId: site.id,
+      fetchedAt: _urlFetchedAt ?? DateTime.now(),
+    );
   }
 
   
@@ -701,9 +719,14 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
       setPlayer();
       return;
     }
-    if (playUrls.length - 1 > currentLineIndex) {
-      Log.d("播放中断，切换到线路${currentLineIndex + 2}");
-      changePlayLine(currentLineIndex + 1);
+    // 换线路前先记失败，并按「未失败且未过期」挑下一条：
+    // 顺序 +1 在整批地址过期时会 1→2→3→1 绕圈，外面看到的就是不停换线路
+    var broken = currentLineIndex.clamp(0, playUrls.length - 1);
+    _failedLines.add(LiveLinePicker.identity(playUrls[broken]));
+    var next = _pickNextLine(from: broken);
+    if (next >= 0) {
+      Log.d("播放中断，切换到线路${next + 1}");
+      changePlayLine(next, auto: true);
       return;
     }
     // 最后一条线路也结束了：先重新取流（TV 之前完全没有这个能力，地址一过期换线也是死链）
@@ -727,6 +750,12 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     errorMsg.value = "直播流中断，点刷新可重连";
     SmartDialog.showToast("直播流中断，正在重连");
   }
+
+  /// 本轮取流中已被证实失效的线路标识，避免在坏线路上来回打转
+  final Set<String> _failedLines = <String>{};
+
+  /// 这一批播放地址的取流时间（算 expire 用）
+  DateTime? _urlFetchedAt;
 
   /// 是否正在重新取流，避免并发
   bool _refreshingPlayUrl = false;
@@ -755,6 +784,8 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
       }
       playUrls.value = playUrl.urls;
       playHeaders = playUrl.headers;
+      _urlFetchedAt = DateTime.now();
+      _failedLines.clear();
       currentLineIndex = keepLine >= 0 && keepLine < playUrl.urls.length
           ? keepLine
           : 0;
@@ -870,13 +901,15 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     });
   }
 
-  void _resetStallState() {
+  void _resetStallState({bool keepRecoveries = false}) {
     _stallTimer?.cancel();
     _stallTimer = null;
     _stableTimer?.cancel();
     _stableTimer = null;
     _bufferingSince = null;
-    _stallRecoveries = 0;
+    if (!keepRecoveries) {
+      _stallRecoveries = 0;
+    }
   }
 
   @override
@@ -907,9 +940,21 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
       errorMsg.value = "播放失败";
       SmartDialog.showToast("播放失败:$error");
     } else {
-      
-      
-      changePlayLine(currentLineIndex + 1);
+      var current = currentLineIndex.clamp(0, playUrls.length - 1);
+      _failedLines.add(LiveLinePicker.identity(playUrls[current]));
+      var next = _pickNextLine(from: current);
+      if (next >= 0) {
+        changePlayLine(next, auto: true);
+        return;
+      }
+      // 没有可换的线路：直接重新取流，别在坏线路上继续转
+      _endRecoveries++;
+      mediaErrorRetryCount = 0;
+      if (_endRecoveries <= 3 && await _refreshPlayUrlAndResume()) {
+        return;
+      }
+      errorMsg.value = "播放失败";
+      SmartDialog.showToast("播放失败:$error");
     }
   }
 

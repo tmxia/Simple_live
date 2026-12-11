@@ -547,17 +547,20 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     _scheduleUrlRefresh();
   }
 
-  void changePlayLine(int index) {
+  /// [auto] 为 true 表示这是程序自己换的线路（断流、卡死、花屏恢复），
+  /// 不是用户点的：不清失败记录、也不清零卡死恢复计数，否则会一直在
+  /// 「卡住 → 换线路 → 计数归零 → 又卡住 → 再换」里转圈。
+  void changePlayLine(int index, {bool auto = false}) {
     currentLineIndex = index;
     PlayerMemory.instance.setLastLine(site.id, index);
     // 用户主动选的线路，允许重试此前被判失败的同一线路
-    if (index >= 0 && index < playUrls.length) {
+    if (!auto && index >= 0 && index < playUrls.length) {
       _failedLines.remove(_lineIdentity(playUrls[index]));
     }
 
     mediaErrorRetryCount = 0;
     _endRecoveries = 0;
-    _resetStallState();
+    _resetStallState(keepRecoveries: auto);
     setPlayer();
     _scheduleUrlRefresh();
   }
@@ -684,7 +687,22 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     await prepareStream(mediaList.map((e) => e.uri).toList());
     _pictureGuard.opened();
 
-    await player.open(Playlist(mediaList));
+    // 直播只把当前线路交给播放器。
+    // 以前是把 playUrls 整表塞进 playlist：mpv 播到某条流 EOF（CDN 断流、
+    // 地址过期都很常见）会自己跳到下一条，界面线路号一动不动，人看到的就是
+    // 「莫名其妙一直在换线路」，而且这段切换根本不经过我们的代码。
+    // 回放要留整表（分集靠 jump）。
+    if (isVod.value) {
+      await player.open(Playlist(mediaList));
+    } else {
+      var index = currentLineIndex;
+      if (index < 0 || index >= mediaList.length) {
+        index = 0;
+        currentLineIndex = 0;
+        currentLineInfo.value = "线路1";
+      }
+      await player.open(Playlist([mediaList[index]]));
+    }
     _armCompatCheck(isVod.value ? "回放" : "直播");
   }
 
@@ -847,6 +865,12 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     currentLineInfo.value = "线路${currentLineIndex + 1}";
     errorMsg.value = "";
 
+    // 直播的播放列表里只有当前这一条地址（见 initPlaylist），切线路只能重开，
+    // jump 到不存在的下标会让播放器直接停在空列表上。回放是整表，照旧 jump。
+    if (!isVod.value) {
+      await initPlaylist();
+      return;
+    }
     await player.jump(currentLineIndex);
   }
 
@@ -891,9 +915,15 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
       _scheduleUrlRefresh();
       return;
     }
-    if (playUrls.length - 1 > currentLineIndex) {
-      Log.d("播放中断，切换到线路${currentLineIndex + 2}");
-      changePlayLine(currentLineIndex + 1);
+    // 换线路前先把这条记成失败，并按「未失败且未过期」挑下一条。
+    // 原来是简单的 +1：虎牙地址过期后整批都是断流地址，就会 1→2→3→1 绕圈，
+    // 人在外面看到的正是「不停地换线路」。
+    var broken = currentLineIndex.clamp(0, playUrls.length - 1);
+    _failedLines.add(_lineIdentity(playUrls[broken]));
+    var next = _pickNextLine(from: broken);
+    if (next >= 0) {
+      Log.d("播放中断，切换到线路${next + 1}");
+      changePlayLine(next, auto: true);
       return;
     }
     // 最后一条线路也结束了：先重新取流续播，取流失败再去问房间状态
@@ -998,7 +1028,7 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
       case PictureFix.nextLine:
         var next = (line + 1) % playUrls.length;
         Log.d("画面花屏：换到线路${next + 1}");
-        changePlayLine(next);
+        changePlayLine(next, auto: true);
       case PictureFix.software:
         if (AppSettingsController.instance.playerCompatMode.value) {
           // 兼容模式是 vo=mediacodec_embed，只认非 copy 的 mediacodec，
@@ -1113,13 +1143,15 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     });
   }
 
-  void _resetStallState() {
+  void _resetStallState({bool keepRecoveries = false}) {
     _stallTimer?.cancel();
     _stallTimer = null;
     _stableTimer?.cancel();
     _stableTimer = null;
     _bufferingSince = null;
-    _stallRecoveries = 0;
+    if (!keepRecoveries) {
+      _stallRecoveries = 0;
+    }
   }
 
   /// 最近一次成功取到播放地址的时间（按 URL 里的 expire 安排主动续期）
@@ -1152,14 +1184,21 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
   /// 当前回放挂过的音轨地址：兼容模式救回重开时要重新挂一次
   String _lastVodAudioUrl = "";
 
-  /// 线路标识：只取 host + path。
-  /// CDN 的鉴权参数每次取流都会变，直接比整条 URL 会把同一条线路当成新线路。
-  String _lineIdentity(String url) {
-    var uri = Uri.tryParse(url);
-    if (uri == null) {
-      return url;
-    }
-    return "${uri.host}${uri.path}";
+  /// 线路标识：只取 host + path（规则见 [LiveLinePicker]）。
+  String _lineIdentity(String url) => LiveLinePicker.identity(url);
+
+  /// 从 [from] 往后挑一条「这一轮还没失败过、也没过期」的线路。
+  /// 返回 -1 表示当前画质已经没有可换的线路（该重新取流了）。
+  /// 断流（mediaEnd）和解码/网络错误（mediaError）共用同一套判断，
+  /// 避免一边记失败、另一边按 +1 顺序绕圈。
+  int _pickNextLine({required int from}) {
+    return LiveLinePicker.pick(
+      urls: playUrls,
+      failed: _failedLines,
+      from: from,
+      siteId: site.id,
+      fetchedAt: _urlFetchedAt ?? DateTime.now(),
+    );
   }
 
   /// 按当前线路 URL 的 expire 时间，安排到期前主动续期。
@@ -1303,32 +1342,11 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     // 2) 记下失败线路，轮换到「未失败且未过期」的线路
     var currentIndex = currentLineIndex.clamp(0, playUrls.length - 1);
     _failedLines.add(_lineIdentity(playUrls[currentIndex]));
-    var fetchedAt = _urlFetchedAt ?? DateTime.now();
-    var next = -1;
-    for (var step = 1; step <= playUrls.length; step++) {
-      var index = (currentIndex + step) % playUrls.length;
-      var url = playUrls[index];
-      if (_failedLines.contains(_lineIdentity(url))) {
-        continue;
-      }
-      var expiresAt = LiveStreamExpiry.expiresAt(
-        url,
-        siteId: site.id,
-        fetchedAt: fetchedAt,
-      );
-      if (expiresAt != null && !expiresAt.isAfter(DateTime.now())) {
-        continue;
-      }
-      next = index;
-      break;
-    }
+    var next = _pickNextLine(from: currentIndex);
     if (next >= 0) {
       mediaErrorRetryCount = 0;
       Log.d("自动切换到线路${next + 1}");
-      currentLineIndex = next;
-      currentLineInfo.value = "线路${next + 1}";
-      setPlayer();
-      _scheduleUrlRefresh();
+      changePlayLine(next, auto: true);
       return;
     }
 

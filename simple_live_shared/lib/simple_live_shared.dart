@@ -20,6 +20,7 @@ export 'src/services/video_stats_reader.dart';
 export 'src/services/bili_hls_relay.dart';
 export 'src/services/stream_line_label.dart';
 export 'src/services/picture_guard.dart';
+export 'src/services/live_line_picker.dart';
 export 'src/services/video_stats.dart';
 export 'src/services/local_storage_service.dart';
 export 'src/services/latent_quality_watcher.dart';
