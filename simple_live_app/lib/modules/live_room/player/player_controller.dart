@@ -16,6 +16,7 @@ import 'package:simple_live_app/app/controller/app_settings_controller.dart';
 import 'package:simple_live_app/app/controller/base_controller.dart';
 import 'package:simple_live_app/app/custom_throttle.dart';
 import 'package:simple_live_app/app/log.dart';
+import 'package:simple_live_app/app/volume_boost.dart';
 import 'package:simple_live_shared/simple_live_shared.dart';
 import 'package:simple_live_app/app/utils.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
@@ -74,6 +75,13 @@ mixin PlayerMixin {
     ).entries) {
       await pp.setProperty(e.key, e.value);
     }
+
+    // 音量增强：先放开 mpv 的音量上限，后面 setVolume 超过 100 才不会被截
+    await VolumeBoost.apply(player);
+    // 上限放开后补写一次：onInit 里写音量时 mpv 还是默认的 130
+    await player.setVolume(
+      AppSettingsController.instance.playerVolume.value,
+    );
   }
 
   /// 按直播流类型补参数（打开新地址前调用）
@@ -679,6 +687,7 @@ mixin PlayerGestureControlMixin
     }
 
     verStartPosition = dy;
+    lastVolume = -1;
     leftVerticalDrag = details.globalPosition.dx < Get.width / 2;
 
     throttle = DelayedThrottle(200);
@@ -716,23 +725,26 @@ mixin PlayerGestureControlMixin
     }
   }
 
-  int lastVolume = -1; 
+  int lastVolume = -1;
 
   void setGestureVolume(double dy) {
+    // 起点：系统音量；系统音量已经开满时算上播放器增益（开了音量增强才有），
+    // 否则每次开滑都会从 100% 掉回去，想调 200% 得滑两次
+    final start = VolumeBoost.dragStart(_currentVolume);
     double value = 0.0;
     double seek;
     if (dy > verStartPosition) {
       value = ((dy - verStartPosition) / (Get.height * 0.5));
 
-      seek = _currentVolume - value;
+      seek = start - value;
       if (seek < 0) {
         seek = 0;
       }
     } else {
       value = ((dy - verStartPosition) / (Get.height * 0.5));
-      seek = value.abs() + _currentVolume;
-      if (seek > 1) {
-        seek = 1;
+      seek = value.abs() + start;
+      if (seek > VolumeBoost.dragMax) {
+        seek = VolumeBoost.dragMax;
       }
     }
     int volume = _convertVolume((seek * 100).round());
@@ -740,19 +752,25 @@ mixin PlayerGestureControlMixin
       return;
     }
     lastVolume = volume;
-    
-    gestureTipText.value = "音量 $volume%";
+
+    gestureTipText.value = volume > 100 ? "音量 $volume%（增强）" : "音量 $volume%";
     throttle?.invoke(() async => await _realSetVolume(volume));
   }
 
-  
   int _convertVolume(int volume) {
     return (volume / 5).round() * 5;
   }
 
   Future _realSetVolume(int volume) async {
     Log.logPrint(volume);
-    VolumeController.instance.setVolume(volume / 100);
+    // 100% 以内只动系统音量；超过时系统音量开满，多出来的交给播放器增益
+    final split = VolumeBoost.split(volume);
+    VolumeBoost.phoneGain = split.gain;
+    final current = await VolumeController.instance.getVolume();
+    if (current != split.system) {
+      await VolumeController.instance.setVolume(split.system);
+    }
+    await player.setVolume(VolumeBoost.phoneOutput);
   }
 
   void setGestureBrightness(double dy) {
@@ -804,9 +822,33 @@ class PlayerController extends BaseController
   void onInit() {
     initSystem();
     initStream();
-    
+
+    // 每个直播间都从「系统音量」开始，播放器增益回到 100%
+    VolumeBoost.phoneGain = 100;
     player.setVolume(AppSettingsController.instance.playerVolume.value);
+    _watchVolumeBoost();
     super.onInit();
+  }
+
+  Worker? _volumeBoostWorker;
+
+  /// 在直播间里改「音量增强」：开着的播放器立刻换上限，超出的音量降回来
+  void _watchVolumeBoost() {
+    _volumeBoostWorker?.dispose();
+    _volumeBoostWorker = ever<int>(
+      AppSettingsController.instance.volumeBoost,
+      (_) async {
+        await VolumeBoost.apply(player);
+        if (VolumeBoost.phoneGain > VolumeBoost.max) {
+          VolumeBoost.phoneGain = VolumeBoost.max;
+        }
+        var target = AppSettingsController.instance.playerVolume.value;
+        if (target > VolumeBoost.max) {
+          target = VolumeBoost.max;
+        }
+        await player.setVolume(target);
+      },
+    );
   }
 
   StreamSubscription<String>? _errorSubscription;
@@ -1019,6 +1061,8 @@ class PlayerController extends BaseController
   @override
   void onClose() async {
     Log.w("播放器关闭");
+    _volumeBoostWorker?.dispose();
+    _volumeBoostWorker = null;
     if (smallWindowState.value) {
       exitSmallWindow();
     }

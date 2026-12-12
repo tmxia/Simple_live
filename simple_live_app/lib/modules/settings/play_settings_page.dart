@@ -100,6 +100,23 @@ class PlaySettingsPage extends GetView<AppSettingsController> {
                 ),
                 AppStyle.divider,
                 Obx(
+                  () => SettingsMenu<int>(
+                    title: "音量增强",
+                    subtitle: "超过 100% 的部分是播放器增益，手机开满系统音量后继续上滑",
+                    value: controller.volumeBoost.value,
+                    valueMap: const {
+                      100: "关闭",
+                      150: "150%",
+                      200: "200%",
+                      300: "300%",
+                    },
+                    onChanged: (e) {
+                      controller.setVolumeBoost(e);
+                    },
+                  ),
+                ),
+                AppStyle.divider,
+                Obx(
                   () => SettingsSwitch(
                     title: "使用HTTPS链接",
                     subtitle: "将http链接替换为https",

@@ -16,6 +16,7 @@ import 'package:simple_live_app/app/controller/app_settings_controller.dart';
 import 'package:simple_live_app/app/log.dart';
 import 'package:simple_live_app/app/sites.dart';
 import 'package:simple_live_app/app/utils.dart';
+import 'package:simple_live_app/app/volume_boost.dart';
 import 'package:simple_live_app/modules/live_room/player/player_controller.dart';
 import 'package:simple_live_app/modules/settings/danmu_settings_page.dart';
 import 'package:simple_live_app/services/db_service.dart';
@@ -1546,8 +1547,10 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
               width: 200,
               child: Slider(
                 min: 0,
-                max: 100,
-                value: AppSettingsController.instance.playerVolume.value,
+                // 开了音量增强才允许拖过 100%，否则上限还是 100
+                max: VolumeBoost.max,
+                value: AppSettingsController.instance.playerVolume.value
+                    .clamp(0.0, VolumeBoost.max),
                 onChanged: (newValue) {
                   player.setVolume(newValue);
                   AppSettingsController.instance.setPlayerVolume(newValue);

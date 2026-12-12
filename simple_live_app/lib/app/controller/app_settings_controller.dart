@@ -99,6 +99,19 @@ class AppSettingsController extends GetxController {
       LocalStorageService.kPlayerVolume,
       100.0,
     );
+
+    // 音量增强上限：老配置没有这一项，或者存了不认识的值，都按关闭处理
+    volumeBoost.value = LocalStorageService.instance.getValue(
+      LocalStorageService.kPlayerVolumeBoost,
+      100,
+    );
+    if (!volumeBoostOptions.contains(volumeBoost.value)) {
+      volumeBoost.value = 100;
+    }
+    // 上限调低以后，记着的音量不能超过它
+    if (playerVolume.value > volumeBoost.value) {
+      playerVolume.value = volumeBoost.value.toDouble();
+    }
     pipHideDanmu.value = LocalStorageService.instance
         .getValue(LocalStorageService.kPIPHideDanmu, true);
 
@@ -428,11 +441,38 @@ class AppSettingsController extends GetxController {
 
   Rx<double> playerVolume = 100.0.obs;
   void setPlayerVolume(double value) {
+    // 播放器音量不能超过音量增强的上限（关了增强就是 100）
+    if (value > volumeBoost.value) {
+      value = volumeBoost.value.toDouble();
+    }
     playerVolume.value = value;
     LocalStorageService.instance.setValue(
       LocalStorageService.kPlayerVolume,
       value,
     );
+  }
+
+  /// 音量增强的可选上限（%），100 表示关闭
+  static const List<int> volumeBoostOptions = [100, 150, 200, 300];
+
+  /// 音量增强上限（%）
+  RxInt volumeBoost = 100.obs;
+  void setVolumeBoost(int value) {
+    if (!volumeBoostOptions.contains(value)) {
+      value = 100;
+    }
+    if (volumeBoost.value == value) {
+      return;
+    }
+    volumeBoost.value = value;
+    LocalStorageService.instance.setValue(
+      LocalStorageService.kPlayerVolumeBoost,
+      value,
+    );
+    // 已经记下的音量超过新上限时降回来
+    if (playerVolume.value > value) {
+      setPlayerVolume(value.toDouble());
+    }
   }
 
   var pipHideDanmu = true.obs;

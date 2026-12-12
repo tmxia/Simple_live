@@ -116,6 +116,9 @@ class LocalStorageService extends GetxService {
   /// 播放器音量
   static const String kPlayerVolume = "PlayerVolume";
 
+  /// 音量增强上限（100 为关闭）
+  static const String kPlayerVolumeBoost = "PlayerVolumeBoost";
+
   /// 小窗隐藏弹幕
   static const String kPIPHideDanmu = "PIPHideDanmu";
 
