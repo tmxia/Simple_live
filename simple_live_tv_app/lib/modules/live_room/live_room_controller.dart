@@ -363,6 +363,16 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     // 恢复该站点上次使用的线路（两端各自记忆，互不影响）
     var lastLine = PlayerMemory.instance.lastLine(site.id);
     currentLineIndex = lastLine < playUrl.urls.length ? lastLine : 0;
+    // 本次观看里真的播起来过的那条还在、还在这一批里，就先回它：
+    // 重新取流后顺序可能变，按线路标识找，不按序号
+    if (_lastPlayedLine.isNotEmpty) {
+      for (var i = 0; i < playUrl.urls.length; i++) {
+        if (LiveLinePicker.identity(playUrl.urls[i]) == _lastPlayedLine) {
+          currentLineIndex = i;
+          break;
+        }
+      }
+    }
     currentLineInfo.value = "线路${currentLineIndex + 1}";
     
     mediaErrorRetryCount = 0;
@@ -381,6 +391,8 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     PlayerMemory.instance.setLastLine(site.id, index);
     if (!auto && index >= 0 && index < playUrls.length) {
       _failedLines.remove(LiveLinePicker.identity(playUrls[index]));
+      // 用户已经放弃「上次播起来过」的那条，等新线路播稳再记
+      _lastPlayedLine = "";
     }
 
     mediaErrorRetryCount = 0;
@@ -397,7 +409,20 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
       from: from,
       siteId: site.id,
       fetchedAt: _urlFetchedAt ?? DateTime.now(),
+      preferred: _lastPlayedLine,
     );
+  }
+
+  /// 本次观看里真的播起来过的那条线路（标识）。
+  /// 断流重连、卡死恢复、重新取流都优先它，而不是从第 1 条重新试
+  String _lastPlayedLine = "";
+
+  /// 画面播出且稳定一段时间后记下来（`_armStableTimer` 的回调里调）
+  void _rememberPlayedLine() {
+    if (currentLineIndex < 0 || currentLineIndex >= playUrls.length) {
+      return;
+    }
+    _lastPlayedLine = LiveLinePicker.identity(playUrls[currentLineIndex]);
   }
 
   
@@ -898,6 +923,7 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     _stableTimer = Timer(PlaybackStallPolicy.stableDuration, () {
       mediaErrorRetryCount = 0;
       _stallRecoveries = 0;
+      _rememberPlayedLine();
     });
   }
 
@@ -1067,6 +1093,9 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     rxRoomId.value = roomId;
     // 立刻作废旧房间还没回来的请求，别等 loadData 才作废
     _roomToken++;
+    // 换房间了：上一个房间哪条线路播得动，跟这个房间无关
+    _lastPlayedLine = "";
+    _failedLines.clear();
 
     
     liveDanmaku.stop();

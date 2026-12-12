@@ -25,6 +25,10 @@ class LiveLinePicker {
 
   /// 从 [from] 之后（环形）挑一条可用线路。
   ///
+  /// [preferred] 是本次观看里真的播起来过的那条线路（标识）。重新取流后
+  /// 线路顺序可能变，所以按标识找；它这一轮没失败、也没过期就先回它，
+  /// 上次播得动说明这条 CDN 对当前网络是通的。
+  ///
   /// [fetchedAt] 是这一批地址的取流时间，用来算 `expire` 是否已过；
   /// [now] 只为测试留口子，线上不传。
   static int pick({
@@ -33,12 +37,27 @@ class LiveLinePicker {
     required int from,
     required String siteId,
     required DateTime fetchedAt,
+    String? preferred,
     DateTime? now,
   }) {
     if (urls.isEmpty) {
       return -1;
     }
     var at = now ?? DateTime.now();
+
+    if (preferred != null &&
+        preferred.isNotEmpty &&
+        !failed.contains(preferred)) {
+      for (var i = 0; i < urls.length; i++) {
+        if (identity(urls[i]) != preferred) {
+          continue;
+        }
+        if (_alive(urls[i], siteId: siteId, fetchedAt: fetchedAt, at: at)) {
+          return i;
+        }
+      }
+    }
+
     var start = from.clamp(0, urls.length - 1);
     for (var step = 1; step <= urls.length; step++) {
       var index = (start + step) % urls.length;
@@ -46,16 +65,25 @@ class LiveLinePicker {
       if (failed.contains(identity(url))) {
         continue;
       }
-      var expiresAt = LiveStreamExpiry.expiresAt(
-        url,
-        siteId: siteId,
-        fetchedAt: fetchedAt,
-      );
-      if (expiresAt != null && !expiresAt.isAfter(at)) {
+      if (!_alive(url, siteId: siteId, fetchedAt: fetchedAt, at: at)) {
         continue;
       }
       return index;
     }
     return -1;
+  }
+
+  static bool _alive(
+    String url, {
+    required String siteId,
+    required DateTime fetchedAt,
+    required DateTime at,
+  }) {
+    var expiresAt = LiveStreamExpiry.expiresAt(
+      url,
+      siteId: siteId,
+      fetchedAt: fetchedAt,
+    );
+    return expiresAt == null || expiresAt.isAfter(at);
   }
 }

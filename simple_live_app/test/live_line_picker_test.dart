@@ -91,5 +91,79 @@ void main() {
       );
       expect(next, -1);
     });
+
+    test("优先回到上次真的播起来过的那条（不按 +1 从第 1 条重试）", () {
+      var urls = [
+        huya("a.huya.com"),
+        huya("b.huya.com"),
+        huya("c.huya.com"),
+      ];
+      // 上次播起来的是第 3 条；断流后从第 3 条起挑，仍然是它
+      var next = LiveLinePicker.pick(
+        urls: urls,
+        failed: {},
+        from: 2,
+        siteId: "huya",
+        fetchedAt: now,
+        preferred: LiveLinePicker.identity(urls[2]),
+        now: now,
+      );
+      expect(next, 2);
+
+      // 重新取流后顺序变了：按标识找回同一条线路，而不是按序号
+      var reordered = [
+        huya("c.huya.com"),
+        huya("a.huya.com"),
+      ];
+      var again = LiveLinePicker.pick(
+        urls: reordered,
+        failed: {},
+        from: 0,
+        siteId: "huya",
+        fetchedAt: now,
+        preferred: LiveLinePicker.identity(urls[2]),
+        now: now,
+      );
+      expect(again, 0);
+    });
+
+    test("上次能播的线路这一轮已经失败或过期，就不再用它", () {
+      var urls = [
+        huya("a.huya.com"),
+        huya("b.huya.com"),
+      ];
+      var preferred = LiveLinePicker.identity(urls[0]);
+
+      // 失败过
+      expect(
+        LiveLinePicker.pick(
+          urls: urls,
+          failed: {preferred},
+          from: 0,
+          siteId: "huya",
+          fetchedAt: now,
+          preferred: preferred,
+          now: now,
+        ),
+        1,
+      );
+
+      // 过期（虎牙 wsTime 是十六进制 Unix 秒，5E0BE100 是 2020 年）也不回它
+      var expired = "https://a.huya.com/live/abc.flv?wsTime=5E0BE100&codec=264";
+      var fresh = "https://b.huya.com/live/abc.flv?codec=264";
+      var list = [expired, fresh];
+      expect(
+        LiveLinePicker.pick(
+          urls: list,
+          failed: {},
+          from: 0,
+          siteId: "huya",
+          fetchedAt: DateTime(2026, 12, 11, 12, 0, 0),
+          preferred: LiveLinePicker.identity(expired),
+          now: DateTime(2026, 12, 11, 13, 0, 0),
+        ),
+        1,
+      );
+    });
   });
 }

@@ -537,6 +537,16 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     // 恢复该站点上次使用的线路（两端各自记忆，互不影响）
     var lastLine = PlayerMemory.instance.lastLine(site.id);
     currentLineIndex = lastLine < playUrl.urls.length ? lastLine : 0;
+    // 本次观看里真的播起来过的那条还在、还在这一批里，就先回它：
+    // 重新取流后顺序可能变，按线路标识找，不按序号
+    if (_lastPlayedLine.isNotEmpty) {
+      for (var i = 0; i < playUrl.urls.length; i++) {
+        if (_lineIdentity(playUrl.urls[i]) == _lastPlayedLine) {
+          currentLineIndex = i;
+          break;
+        }
+      }
+    }
     currentLineInfo.value = "线路${currentLineIndex + 1}";
 
     mediaErrorRetryCount = 0;
@@ -554,9 +564,11 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
   void changePlayLine(int index, {bool auto = false}) {
     currentLineIndex = index;
     PlayerMemory.instance.setLastLine(site.id, index);
-    // 用户主动选的线路，允许重试此前被判失败的同一线路
+    // 用户主动选的线路，允许重试此前被判失败的同一线路；
+    // 同时忘掉「上次播起来过」的那条——用户已经放弃它了，等新线路播稳再记
     if (!auto && index >= 0 && index < playUrls.length) {
       _failedLines.remove(_lineIdentity(playUrls[index]));
+      _lastPlayedLine = "";
     }
 
     mediaErrorRetryCount = 0;
@@ -1141,6 +1153,7 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     _stableTimer = Timer(PlaybackStallPolicy.stableDuration, () {
       mediaErrorRetryCount = 0;
       _stallRecoveries = 0;
+      _rememberPlayedLine();
     });
   }
 
@@ -1199,7 +1212,20 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
       from: from,
       siteId: site.id,
       fetchedAt: _urlFetchedAt ?? DateTime.now(),
+      preferred: _lastPlayedLine,
     );
+  }
+
+  /// 本次观看里真的播起来过的那条线路（标识）。
+  /// 断流重连、卡死恢复、重新取流都优先它，而不是从第 1 条重新试
+  String _lastPlayedLine = "";
+
+  /// 画面播出且稳定一段时间后记下来（`_armStableTimer` 的回调里调）
+  void _rememberPlayedLine() {
+    if (currentLineIndex < 0 || currentLineIndex >= playUrls.length) {
+      return;
+    }
+    _lastPlayedLine = _lineIdentity(playUrls[currentLineIndex]);
   }
 
   /// 按当前线路 URL 的 expire 时间，安排到期前主动续期。
@@ -1909,6 +1935,9 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     rxRoomId.value = roomId;
     // 立刻作废旧房间还没回来的请求，别等 loadData 才作废
     _roomToken++;
+    // 换房间了：上一个房间哪条线路播得动，跟这个房间无关
+    _lastPlayedLine = "";
+    _failedLines.clear();
 
     
     liveDanmaku.stop();

@@ -1,0 +1,7 @@
+# Dart / Flutter 生成物
+.dart_tool/
+.packages
+build/
+
+# 包自身不带锁文件（App/TV 才锁）
+pubspec.lock
