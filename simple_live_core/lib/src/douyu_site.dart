@@ -3,6 +3,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
 
+import 'package:crypto/crypto.dart' as crypto;
 import 'package:simple_live_core/src/common/http_client.dart';
 import 'package:simple_live_core/src/model/live_contribution_rank.dart';
 import 'package:html_unescape/html_unescape.dart';
@@ -12,6 +13,7 @@ part 'douyu/douyu_models.dart';
 part 'douyu/douyu_auth.dart';
 part 'douyu/douyu_probe.dart';
 part 'douyu/douyu_quality.dart';
+part 'douyu/douyu_websec.dart';
 part 'douyu/douyu_play.dart';
 part 'douyu/douyu_room.dart';
 
@@ -72,6 +74,14 @@ class DouyuSite implements LiveSite, LatentQualitySite {
   String _argsValue = "";
   DateTime _argsAt = DateTime.fromMillisecondsSinceEpoch(0);
   static const Duration _argsTtl = Duration(seconds: 20);
+
+  /// 网页取流通道（`getH5PlayV1`）的密钥材料，见 douyu_websec.dart。
+  Map<String, dynamic>? _webKey;
+  String _webKeyDid = "";
+  DateTime _webKeyAt = DateTime.fromMillisecondsSinceEpoch(0);
+
+  /// V1 通道最近一次被服务端拒绝的原因（仅用于日志/诊断）。
+  String lastWebError = "";
 
   @override
   String id = "douyu";
@@ -187,6 +197,14 @@ class DouyuSite implements LiveSite, LatentQualitySite {
   }) async {
     lastServedRate = null;
     var data = quality.data as DouyuPlayData;
+    // 档位请求里服务端顺带给了默认档的直链：一分钟内直接用它播放，
+    // 不再多打一次取流接口（房间配额紧张，少一次请求就少一次 -6）。
+    if (data.directUrl.isNotEmpty &&
+        DateTime.now().difference(data.directAt) <
+            const Duration(seconds: 60)) {
+      lastServedRate = data.rate;
+      return LivePlayUrl(urls: [data.directUrl]);
+    }
     var urls = await _fetchUrls(detail.roomId, data, fallback: detail.data);
 
     // 带了 dy_auth 却一条线路都取不到：先怀疑票据失效，临时摘掉票据再试一次，

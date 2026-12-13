@@ -13,6 +13,13 @@ extension DouyuPlayApi on DouyuSite {
     Object? fallback,
     bool forceArgs = false,
   }) async {
+    // 先走网页通道（V1）：它和网页播放器同源，不参与 V0 的房间级限流，
+    // 一起看 / 影院房也只有这条能稳定拿到流。失败再回退 V0。
+    final webUrls = await _fetchUrlsV1(roomId, data);
+    if (webUrls.isNotEmpty) {
+      return webUrls;
+    }
+
     var args = await _getFreshPlayArgs(
       roomId,
       fallback: fallback,
@@ -27,6 +34,23 @@ extension DouyuPlayApi on DouyuSite {
       urls = await _fetchUrlsWithArgs(roomId, args, data);
     }
     return urls;
+  }
+
+  /// 用 V1（网页）通道按当前档位取流。
+  ///
+  /// 只打**一条**请求：V1 同样受房间级频次限制（实测连打 9 次后全 -6），
+  /// 按 CDN 并发只会更快用光配额。取回的那条地址就是网页播放器在用的地址。
+  Future<List<String>> _fetchUrlsV1(String roomId, DouyuPlayData data) async {
+    final payload = await getWebPlayData(
+      roomId: roomId,
+      rate: data.rate,
+      cdn: data.cdns.isEmpty ? "" : data.cdns.first,
+    );
+    if (payload == null) {
+      return const [];
+    }
+    final url = _webUrlOf(payload);
+    return url.isEmpty ? const [] : [url];
   }
 
   Future<List<String>> _fetchUrlsWithArgs(
