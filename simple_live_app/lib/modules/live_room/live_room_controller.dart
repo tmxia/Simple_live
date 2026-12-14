@@ -971,6 +971,7 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
   StreamSubscription<Duration>? _positionSubscription;
   final PlaybackProgressWatch _progressWatch = PlaybackProgressWatch();
   Timer? _settleFallbackTimer;
+  Timer? _stallCreditTimer;
   // ---- B 站 HLS 本机中转（分段并行下载，避免过期被跳过）----
   DateTime? _relayRestartAt;
 
@@ -1122,6 +1123,8 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
       _stallTimer = null;
       _bufferingSince = null;
       if (player.state.playing) {
+        // 缓冲结束并持续在播，就把这次卡死用掉的恢复次数还回来
+        _armStallCreditTimer();
         _armStableTimerIfSettled();
       }
       return;
@@ -1133,6 +1136,8 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     // 又开始缓冲了：position 判定作废，等这次真正播起来再说
     _settleFallbackTimer?.cancel();
     _settleFallbackTimer = null;
+    _stallCreditTimer?.cancel();
+    _stallCreditTimer = null;
     _bufferingSince ??= DateTime.now();
     _armStallTimer(PlaybackStallPolicy.stallTimeout, _bufferingSince!);
   }
@@ -1140,14 +1145,19 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
   /// 稳定计时器的启动闸门。
   ///
   /// 正常情况要看到位置递进；但有少数源（部分 HLS 切片、某些壳播放器）直播态
-  /// position 一直是 0，永远等不到递进。所以再留一条兜底：非缓冲状态下等满 30 秒
-  /// 仍没有递进，就按旧口径认为已经稳定——否则这类源一次偶发错误后就再也不清零，
-  /// 会被误判成「所有线路都不可用」。
+  /// position 一直是 0，永远等不到递进。所以再留一条兜底，但只对「从来没报过
+  /// 位置」的源生效：一旦见过位置变化又停住，那是假播放/真卡死，不能放过。
   void _armStableTimerIfSettled() {
     if (_progressWatch.confirmed) {
       _settleFallbackTimer?.cancel();
       _settleFallbackTimer = null;
       _armStableTimer();
+      return;
+    }
+    if (_progressWatch.everAdvanced) {
+      // 源在报位置却不动：等它真的动起来，不要兜底放行
+      _settleFallbackTimer?.cancel();
+      _settleFallbackTimer = null;
       return;
     }
     if (_settleFallbackTimer != null) {
@@ -1158,13 +1168,13 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
       if (_disposed || isVod.value) {
         return;
       }
-      if (_progressWatch.confirmed) {
+      if (_progressWatch.confirmed || _progressWatch.everAdvanced) {
         return;
       }
       if (!player.state.playing || player.state.buffering) {
         return;
       }
-      Log.d("30 秒内播放位置未递进，按稳定处理（该源可能不报 position）");
+      Log.d("30 秒内从未收到位置变化，按稳定处理（该源不报 position）");
       _armStableTimer();
     });
   }
@@ -1204,7 +1214,12 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
 
   void _recoverFromStall(double? speed) {
     if (_stallRecoveries >= PlaybackStallPolicy.maxRecoveriesPerPlaylist) {
+      // 以前这里只写日志，界面上就是无限转圈、什么都不说
       Log.d("卡死自动恢复已达上限，等待用户手动刷新");
+      if (errorMsg.value.isEmpty) {
+        errorMsg.value = "直播流一直加载不出来，请手动刷新或切换线路";
+        SmartDialog.showToast("直播流一直加载不出来，请刷新或切换线路");
+      }
       return;
     }
     _stallRecoveries++;
@@ -1221,6 +1236,17 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     _stableTimer?.cancel();
     _stableTimer = Timer(PlaybackStallPolicy.stableDuration, () {
       mediaErrorRetryCount = 0;
+    });
+  }
+
+  /// 卡死恢复次数的归还通道。
+  ///
+  /// 这一步**不能**绑在「位置递进」上：转圈本身就意味着位置不动，
+  /// 拿它当条件会让转圈场景永远还不回次数，用完 3 次就彻底躺平，
+  /// 表现就是一直转圈、也不再自救。所以只要求「非缓冲 + 在播」持续一段时间。
+  void _armStallCreditTimer() {
+    _stallCreditTimer?.cancel();
+    _stallCreditTimer = Timer(PlaybackStallPolicy.stableDuration, () {
       _stallRecoveries = 0;
     });
   }
@@ -1233,6 +1259,8 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     _bufferingSince = null;
     _settleFallbackTimer?.cancel();
     _settleFallbackTimer = null;
+    _stallCreditTimer?.cancel();
+    _stallCreditTimer = null;
     if (!keepRecoveries) {
       _stallRecoveries = 0;
     }

@@ -47,6 +47,20 @@ void main() {
       expect(watch.feed(const Duration(milliseconds: 300)), isTrue);
     });
 
+    test('everAdvanced 区分「不报位置」和「报位置但卡住」', () {
+      final silent = PlaybackProgressWatch();
+      silent.feed(Duration.zero);
+      silent.feed(Duration.zero);
+      expect(silent.everAdvanced, isFalse);
+
+      final stuck = PlaybackProgressWatch();
+      stuck.feed(const Duration(seconds: 30));
+      expect(stuck.everAdvanced, isTrue);
+      // 报过位置之后停住，就不能再走 30 秒兜底
+      expect(stuck.feed(const Duration(seconds: 30)), isFalse);
+      expect(stuck.confirmed, isFalse);
+    });
+
     test('reset 清掉位置基准与确认状态', () {
       final watch = PlaybackProgressWatch();
       watch.feed(const Duration(milliseconds: 300));

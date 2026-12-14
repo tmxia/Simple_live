@@ -17,9 +17,17 @@ class PlaybackProgressWatch {
 
   Duration _last = Duration.zero;
   bool _confirmed = false;
+  bool _everAdvanced = false;
 
   /// 本轮播放是否已经被证实真的在走
   bool get confirmed => _confirmed;
+
+  /// 本轮是否见过任何位置变化（哪怕只是跳变）。
+  ///
+  /// 用来区分两种「位置不动」：源压根不报 position（这里一直是 false），
+  /// 和源在报但卡住了（这里为 true）。前者要退回旧的宽松判定，
+  /// 后者正是假播放/真卡死，不能放过。
+  bool get everAdvanced => _everAdvanced;
 
   /// 当前记录到的位置基准，仅用于测试与日志
   Duration get lastPosition => _last;
@@ -28,6 +36,7 @@ class PlaybackProgressWatch {
   void reset() {
     _last = Duration.zero;
     _confirmed = false;
+    _everAdvanced = false;
   }
 
   /// 喂一次位置上报。
@@ -36,6 +45,9 @@ class PlaybackProgressWatch {
   bool feed(Duration position) {
     final advanced = position - _last;
     _last = position;
+    if (advanced != Duration.zero) {
+      _everAdvanced = true;
+    }
     if (advanced <= Duration.zero || advanced > maxStep) {
       if (position == Duration.zero) {
         _confirmed = false;
