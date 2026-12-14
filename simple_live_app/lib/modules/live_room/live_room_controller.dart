@@ -137,6 +137,8 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
 
     // 静默卡死判定：mediaError 只在播放器报错/结束时触发，一直转圈不会回调
     _bufferingSubscription = player.stream.buffering.listen(_onBufferingChanged);
+    // 真播判定：位置真的往前走了才算这一轮恢复成功
+    _positionSubscription = player.stream.position.listen(_onPositionChanged);
     // 画面花屏分级处理：只认视频解码持续出错（不认 duplicated MOOV）
     _pictureLogSubscription = player.stream.log.listen(_onPlayerLog);
 
@@ -687,6 +689,8 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
 
     await prepareStream(mediaList.map((e) => e.uri).toList());
     _pictureGuard.opened();
+    // 换地址了，上一条流的位置不再代表这一条的进度
+    _resetProgressWatch();
 
     // 直播只把当前线路交给播放器。
     // 以前是把 playUrls 整表塞进 playlist：mpv 播到某条流 EOF（CDN 断流、
@@ -703,6 +707,11 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
         currentLineInfo.value = "线路1";
       }
       await player.open(Playlist([mediaList[index]]));
+    }
+    // 有的源从头到尾不进缓冲，等不到 buffering 事件，这里先挂上兜底计时：
+    // 30 秒内位置一直不递进、但确实在播，就按稳定处理。
+    if (!isVod.value) {
+      _armStableTimerIfSettled();
     }
     _armCompatCheck(isVod.value ? "回放" : "直播");
   }
@@ -954,6 +963,14 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
 
   // ---- 静默卡死判定（缓冲超时 + 慢网宽限）----
   StreamSubscription<bool>? _bufferingSubscription;
+
+  // ---- 真播判定（位置递进，而不是 playing 事件）----
+  // media_kit 在还没解出画面时就会先发 playing=true，甚至先把 position 报成 0。
+  // 只认 playing 会把「停在首帧的假播放」当成功：重试预算被清零、卡死计数被清零，
+  // 下一轮失败又从零开始算，于是线路一条条换下去却始终起不来。
+  StreamSubscription<Duration>? _positionSubscription;
+  final PlaybackProgressWatch _progressWatch = PlaybackProgressWatch();
+  Timer? _settleFallbackTimer;
   // ---- B 站 HLS 本机中转（分段并行下载，避免过期被跳过）----
   DateTime? _relayRestartAt;
 
@@ -1067,6 +1084,35 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
   DateTime? _bufferingSince;
   int _stallRecoveries = 0;
 
+  /// 位置真的往前走了才算「这一轮播起来了」。
+  ///
+  /// 只认 playing 会漏掉一类源：解码器打开、playing=true、但画面停在首帧不动，
+  /// 既不报错也不进 buffering。这种假播放会让稳定计时器照常跑完、把重试预算清零，
+  /// 于是「换线 → 假播放 → 预算清零 → 再失败 → 再换线」可以无限循环，
+  /// 界面上就是线路号一直在跳、画面始终不活。
+  ///
+  /// 判定口径：位置递增 0～3 秒视为真播；位置回退（重开/换源）或跨度超过 3 秒
+  /// （seek、时间轴重置）只更新基准，不算进度。
+  void _onPositionChanged(Duration position) {
+    if (_disposed || isVod.value) {
+      return;
+    }
+    if (!_progressWatch.feed(position)) {
+      return;
+    }
+    // 刚确认这一轮真的在走：允许「稳定一段时间后清零失败计数」
+    if (player.state.playing && !player.state.buffering) {
+      _armStableTimer();
+    }
+  }
+
+  /// 每次 open 新地址前重置判定，避免上一条流的位置被当成新流的进度
+  void _resetProgressWatch() {
+    _progressWatch.reset();
+    _settleFallbackTimer?.cancel();
+    _settleFallbackTimer = null;
+  }
+
   void _onBufferingChanged(bool buffering) {
     if (_disposed || isVod.value) {
       return;
@@ -1076,7 +1122,7 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
       _stallTimer = null;
       _bufferingSince = null;
       if (player.state.playing) {
-        _armStableTimer();
+        _armStableTimerIfSettled();
       }
       return;
     }
@@ -1084,8 +1130,43 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     if (!player.state.playing) {
       return;
     }
+    // 又开始缓冲了：position 判定作废，等这次真正播起来再说
+    _settleFallbackTimer?.cancel();
+    _settleFallbackTimer = null;
     _bufferingSince ??= DateTime.now();
     _armStallTimer(PlaybackStallPolicy.stallTimeout, _bufferingSince!);
+  }
+
+  /// 稳定计时器的启动闸门。
+  ///
+  /// 正常情况要看到位置递进；但有少数源（部分 HLS 切片、某些壳播放器）直播态
+  /// position 一直是 0，永远等不到递进。所以再留一条兜底：非缓冲状态下等满 30 秒
+  /// 仍没有递进，就按旧口径认为已经稳定——否则这类源一次偶发错误后就再也不清零，
+  /// 会被误判成「所有线路都不可用」。
+  void _armStableTimerIfSettled() {
+    if (_progressWatch.confirmed) {
+      _settleFallbackTimer?.cancel();
+      _settleFallbackTimer = null;
+      _armStableTimer();
+      return;
+    }
+    if (_settleFallbackTimer != null) {
+      return;
+    }
+    _settleFallbackTimer = Timer(const Duration(seconds: 30), () {
+      _settleFallbackTimer = null;
+      if (_disposed || isVod.value) {
+        return;
+      }
+      if (_progressWatch.confirmed) {
+        return;
+      }
+      if (!player.state.playing || player.state.buffering) {
+        return;
+      }
+      Log.d("30 秒内播放位置未递进，按稳定处理（该源可能不报 position）");
+      _armStableTimer();
+    });
   }
 
   void _armStallTimer(Duration timeout, DateTime since) {
@@ -1150,6 +1231,8 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     _stableTimer?.cancel();
     _stableTimer = null;
     _bufferingSince = null;
+    _settleFallbackTimer?.cancel();
+    _settleFallbackTimer = null;
     if (!keepRecoveries) {
       _stallRecoveries = 0;
     }
@@ -1999,6 +2082,7 @@ ${error?.stackTrace}''');
     _cancelUrlRefresh();
     _bufferingSubscription?.cancel();
     _pictureLogSubscription?.cancel();
+    _positionSubscription?.cancel();
     _resetStallState();
     super.onClose();
   }
