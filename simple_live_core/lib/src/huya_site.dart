@@ -158,6 +158,7 @@ class HuyaSite implements LiveSite {
         data: {
           "urls": urlData.lines,
           "bitRate": item.bitRate,
+          "codecType": item.codecType,
         },
         quality: item.name,
       ));
@@ -189,11 +190,14 @@ class HuyaSite implements LiveSite {
       {required LiveRoomDetail detail,
       required LivePlayQuality quality}) async {
     var ls = <String>[];
+    final codecType =
+        int.tryParse(quality.data["codecType"]?.toString() ?? "") ?? 0;
     for (var element in quality.data["urls"]) {
       var line = element as HuyaLineModel;
       var url = '';
       try {
-        url = await getPlayUrl(line, quality.data["bitRate"]);
+        url = await getPlayUrl(line, quality.data["bitRate"],
+            codecType: codecType);
       } catch (e) {
         CoreLog.error(e);
       }
@@ -213,10 +217,13 @@ class HuyaSite implements LiveSite {
     );
   }
 
-  Future<String> getPlayUrl(HuyaLineModel line, int bitRate) async {
+  Future<String> getPlayUrl(HuyaLineModel line, int bitRate,
+      {int codecType = 0}) async {
     var antiCode = await getCndTokenInfoEx(line.streamName);
     antiCode = buildAntiCode(line.streamName, line.presenterUid, antiCode);
-    var url = '${line.line}/${line.streamName}.flv?${antiCode}&codec=264';
+    // H.265 档位必须传 codec=265，否则服务端按 H.264 找流，直接拉不动
+    final codec = codecType == 1 ? "265" : "264";
+    var url = '${line.line}/${line.streamName}.flv?${antiCode}&codec=$codec';
     if (bitRate > 0) {
       url += "&ratio=$bitRate";
     }
@@ -373,8 +380,11 @@ class HuyaSite implements LiveSite {
     var biterates = tLiveInfo["tLiveStreamInfo"]["vBitRateInfo"]["value"];
     for (var item in biterates) {
       var rawName = item["sDisplayName"]?.toString() ?? "";
-      // HDR 档要走 hevc/hdr 通道，普通 flv 拉流拿不到，保持剔除
-      if (rawName.contains("HDR")) {
+      // HDR 档要走 hevc/hdr 通道，普通 flv 拉流拿不到，保持剔除；
+      // 4K 是虎牙 VIP 专属档，非 VIP 账号去拉会被边缘节点 403 / 限速，
+      // 解析阶段就剔掉，否则用户选中它只会看到一直转圈。
+      var upperName = rawName.toUpperCase();
+      if (upperName.contains("HDR") || upperName.contains("4K")) {
         continue;
       }
       var bitRate =
@@ -392,7 +402,25 @@ class HuyaSite implements LiveSite {
       huyaBiterates.add(HuyaBitRateModel(
         bitRate: bitRate,
         name: name,
+        codecType: int.tryParse(item["iCodecType"]?.toString() ?? "") ?? 0,
       ));
+    }
+    // 剔完之后一档不剩（房间只开了 4K/HDR），退回不过滤，至少留下一个能选的档
+    if (huyaBiterates.isEmpty) {
+      for (var item in biterates) {
+        var rawName = item["sDisplayName"]?.toString() ?? "";
+        var bitRate =
+            item["iBitRate"] is num ? (item["iBitRate"] as num).toInt() : 0;
+        var name = bitRate == 0 ? "原画" : rawName;
+        if (name.isEmpty || huyaBiterates.any((e) => e.name == name)) {
+          continue;
+        }
+        huyaBiterates.add(HuyaBitRateModel(
+          bitRate: bitRate,
+          name: name,
+          codecType: int.tryParse(item["iCodecType"]?.toString() ?? "") ?? 0,
+        ));
+      }
     }
 
     var topSid = roomInfo["topSid"];
@@ -899,9 +927,14 @@ class HuyaBitRateModel {
   final String name;
   final int bitRate;
 
+  /// 服务端下发的编码类型：1 表示该档位是 H.265，取流时 codec 必须传 265。
+  /// 写死 264 去拉 H.265 档会拿不到流（403 或直接拉不动）。
+  final int codecType;
+
   HuyaBitRateModel({
     required this.bitRate,
     required this.name,
+    this.codecType = 0,
   });
 
   @override
@@ -909,6 +942,7 @@ class HuyaBitRateModel {
     return json.encode({
       "name": name,
       "bitRate": bitRate,
+      "codecType": codecType,
     });
   }
 }

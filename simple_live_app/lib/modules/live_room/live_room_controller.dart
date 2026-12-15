@@ -712,6 +712,7 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     // 30 秒内位置一直不递进、但确实在播，就按稳定处理。
     if (!isVod.value) {
       _armStableTimerIfSettled();
+      _startCatchUpWatch();
     }
     _armCompatCheck(isVod.value ? "回放" : "直播");
   }
@@ -1212,6 +1213,83 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     return null;
   }
 
+  // ---- 直播追帧（缓冲多余时略提倍速）----
+  Timer? _catchUpTimer;
+  bool _catchingUp = false;
+  double _appliedRate = 1.0;
+  final BufferFloor _bufferFloor = BufferFloor();
+
+  /// 每 2 秒量一次「手上还压着多少秒的流」，够多就加速吃掉。
+  /// 只在直播、在播、且不在缓冲时量——缓冲时缓存高是"没在播"造成的，不是延迟。
+  void _startCatchUpWatch() {
+    _catchUpTimer?.cancel();
+    _bufferFloor.clear();
+    _catchingUp = false;
+    // 换流后倍速不会自动回到 1.0，必须显式复位，否则新线路一开播就是 1.2 倍
+    if (_appliedRate != 1.0) {
+      _appliedRate = 1.0;
+      player.setRate(1.0);
+    }
+    _catchUpTimer = Timer.periodic(
+      const Duration(seconds: 2),
+      (_) => _tickCatchUp(),
+    );
+  }
+
+  void _stopCatchUpWatch({bool restoreRate = true}) {
+    _catchUpTimer?.cancel();
+    _catchUpTimer = null;
+    _bufferFloor.clear();
+    _catchingUp = false;
+    if (restoreRate && _appliedRate != 1.0) {
+      _appliedRate = 1.0;
+      player.setRate(1.0);
+    }
+  }
+
+  Future<void> _tickCatchUp() async {
+    if (_disposed || isVod.value) {
+      return;
+    }
+    if (!player.state.playing || player.state.buffering) {
+      _bufferFloor.clear();
+      _applyCatchUpRate(1.0, 0);
+      return;
+    }
+    final ahead = await _bufferAheadSeconds();
+    if (ahead == null) {
+      return;
+    }
+    _bufferFloor.add(ahead);
+    // HLS 整段到达时缓冲会跳高，用窗口谷底判断才是稳定延迟
+    final floor = _bufferFloor.floor() ?? ahead;
+    final r = CatchUpPolicy.decide(ahead: floor, catchingUp: _catchingUp);
+    _catchingUp = r.catchingUp;
+    _applyCatchUpRate(r.rate, floor);
+  }
+
+  void _applyCatchUpRate(double rate, double ahead) {
+    if ((rate - _appliedRate).abs() < 0.01) {
+      return;
+    }
+    Log.d("追帧倍速 ${_appliedRate.toStringAsFixed(2)}→"
+        "${rate.toStringAsFixed(2)}（缓冲 ${ahead.toStringAsFixed(1)}s）");
+    _appliedRate = rate;
+    player.setRate(rate);
+  }
+
+  /// mpv 的 demuxer-cache-duration（秒），即已缓存但还没播出去的量
+  Future<double?> _bufferAheadSeconds() async {
+    final platform = player.platform;
+    if (platform is NativePlayer) {
+      try {
+        final raw = await platform.getProperty('demuxer-cache-duration');
+        return double.tryParse(raw.trim());
+      } catch (_) {}
+    }
+    return null;
+  }
+
   void _recoverFromStall(double? speed) {
     if (_stallRecoveries >= PlaybackStallPolicy.maxRecoveriesPerPlaylist) {
       // 以前这里只写日志，界面上就是无限转圈、什么都不说
@@ -1465,6 +1543,11 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     // 3) 当前画质所有线路都失效 → 重新取流，最多 2 轮
     _recoveryRounds++;
     if (_recoveryRounds > 2) {
+      // 虎牙 2K 档是 H.265（老式 FLV CodecID=12），解码器挑食时会一直起不来，
+      // 与其卡在这一档反复重试，不如退到同房间的 H.264 档
+      if (_tryFallbackFromHevc()) {
+        return;
+      }
       mediaErrorRetryCount = 0;
       errorMsg.value = "当前画质的所有线路均不可用，请刷新或切换清晰度";
       SmartDialog.showToast("播放失败：当前清晰度所有线路均不可用");
@@ -1474,6 +1557,55 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     Log.d("当前画质线路全部失效，重新取流（第$_recoveryRounds轮）");
     await _refreshPlayUrlAndResume();
   }
+
+  /// 虎牙 H.265 档退档。
+  ///
+  /// 虎牙的 2K 档在 `codec=265` 下给的是老式 FLV（视频 codecId=12），
+  /// 不是标准的 Enhanced FLV。解码器/硬件不支持时不会有明确报错，
+  /// 表现就是一直转圈，换线路也一样——因为问题在编码不在 CDN。
+  /// 这种情况退到同房间的 H.264 档，播放体验比死守 2K 好。
+  bool _tryFallbackFromHevc() {
+    if (site.id != "huya" || isVod.value) {
+      return false;
+    }
+    if (currentQuality < 0 || currentQuality >= qualites.length) {
+      return false;
+    }
+    if (_codecTypeOf(qualites[currentQuality]) != 1) {
+      return false;
+    }
+    final candidates = <int>[];
+    for (var i = 0; i < qualites.length; i++) {
+      if (i != currentQuality && _codecTypeOf(qualites[i]) != 1) {
+        candidates.add(i);
+      }
+    }
+    if (candidates.isEmpty) {
+      return false;
+    }
+    // 退档要退到「同房间最好的 H.264 档」，不能随手挑到流畅档。
+    // 虎牙原画的 bitRate 是 0，按约定它比任何带码率的档都高。
+    int score(int i) {
+      final br =
+          int.tryParse(qualites[i].data["bitRate"]?.toString() ?? "") ?? 0;
+      return br == 0 ? 1 << 30 : br;
+    }
+
+    candidates.sort((a, b) => score(b).compareTo(score(a)));
+    final idx = candidates.first;
+    final name = qualites[idx].quality;
+    Log.d("H.265 档恢复失败，自动退到「$name」");
+    SmartDialog.showToast("当前档解码失败，已切换到「$name」");
+    currentQuality = idx;
+    _recoveryRounds = 0;
+    mediaErrorRetryCount = 0;
+    _failedLines.clear();
+    getPlayUrl();
+    return true;
+  }
+
+  static int _codecTypeOf(LivePlayQuality q) =>
+      int.tryParse(q.data["codecType"]?.toString() ?? "") ?? 0;
 
   /// 读取SC
   void getSuperChatMessage() async {
@@ -2111,6 +2243,7 @@ ${error?.stackTrace}''');
     _bufferingSubscription?.cancel();
     _pictureLogSubscription?.cancel();
     _positionSubscription?.cancel();
+    _stopCatchUpWatch();
     _resetStallState();
     super.onClose();
   }
