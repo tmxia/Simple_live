@@ -1,11 +1,13 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import 'package:flutter_smart_dialog/flutter_smart_dialog.dart';
 import 'package:get/get.dart';
 import 'package:simple_live_app/app/controller/base_controller.dart';
 import 'package:simple_live_app/app/log.dart';
 import 'package:simple_live_app/services/douyu_account_service.dart';
+import 'package:simple_live_shared/simple_live_shared.dart' show DouyuAccountBase;
 
 /// 斗鱼登录
 ///
@@ -31,6 +33,12 @@ class DouyuLoginController extends BaseController {
   Timer? _pollTimer;
   bool _done = false;
 
+  /// 打开登录页时已经存在的那张票据（即被判失效、想换掉的那张）
+  String _baselineAuth = "";
+
+  /// 旧票据还没换掉时的提醒只弹一次，避免轮询每 2 秒弹一次
+  bool _staleWarned = false;
+
   @override
   void onInit() {
     _pollTimer = Timer.periodic(const Duration(seconds: 2), (_) {
@@ -49,7 +57,73 @@ class DouyuLoginController extends BaseController {
 
   void onWebViewCreated(InAppWebViewController controller) {
     webViewController = controller;
-    webViewController!.loadUrl(urlRequest: URLRequest(url: WebUri(kLoginUrl)));
+    _baselineAuth = DouyuAccountService.instance.auth;
+    unawaited(_openLoginPage(controller));
+  }
+
+  /// 打开登录页前，如果当前票据已被判定失效，先把浏览器里的斗鱼会话清掉
+  ///
+  /// 不清的话，登录页会因为「已是登录状态」直接跳回首页，用户根本看不到
+  /// 登录表单；此时抓到的仍是那张废票据，等于把失效票据又保存一遍。
+  /// 只清斗鱼域，不影响其它平台的网页登录态。
+  Future<void> _openLoginPage(InAppWebViewController controller) async {
+    if (DouyuAccountService.instance.authInvalid.value) {
+      await _clearStaleDouyuCookies();
+    }
+    await controller.loadUrl(
+      urlRequest: URLRequest(url: WebUri(kLoginUrl)),
+    );
+  }
+
+  Future<void> _clearStaleDouyuCookies() async {
+    for (final host in const [
+      "www.douyu.com",
+      "m.douyu.com",
+      "passport.douyu.com",
+      "douyu.com",
+    ]) {
+      for (final domain in [host, ".douyu.com"]) {
+        try {
+          await cookieManager.deleteCookies(
+            url: WebUri("https://$host/"),
+            domain: domain,
+          );
+        } catch (e) {
+          Log.i("斗鱼 Cookie 清理失败($host / $domain): $e");
+        }
+      }
+    }
+  }
+
+  /// 抓到的票据是否还是打开页面时那张被判失效的旧票据
+  ///
+  /// 失效后重新登录，Cookie 存储里那张票不是空的、结构也完整，只是服务端
+  /// 拒绝；不做这个判断就会「一打开就报授权成功」，把废票据原样存回去。
+  @visibleForTesting
+  static bool isSameRejectedAuth({
+    required bool authInvalid,
+    required String baseline,
+    required String collected,
+  }) {
+    if (!authInvalid || baseline.isEmpty) {
+      return false;
+    }
+    final parsed = DouyuAccountBase.parseAuth(collected);
+    return parsed.isNotEmpty && parsed == baseline;
+  }
+
+  bool _blockedByStaleAuth(String value, {bool manual = false}) {
+    final stale = isSameRejectedAuth(
+      authInvalid: DouyuAccountService.instance.authInvalid.value,
+      baseline: _baselineAuth,
+      collected: value,
+    );
+    if (stale && (manual || !_staleWarned)) {
+      _staleWarned = true;
+      Log.i("斗鱼登录：抓到的仍是打开页面时的旧票据，继续等待新登录");
+      SmartDialog.showToast("网页里还是旧的登录状态，请先在页面内退出登录，再重新登录");
+    }
+    return stale;
   }
 
   void onLoadStop(InAppWebViewController controller, Uri? uri) {
@@ -71,6 +145,9 @@ class DouyuLoginController extends BaseController {
     }
     final value = await _collectCookie(uri);
     if (value.isEmpty) {
+      return;
+    }
+    if (_blockedByStaleAuth(value)) {
       return;
     }
     _done = true;
@@ -96,6 +173,9 @@ class DouyuLoginController extends BaseController {
         if (manual) {
           SmartDialog.showToast("尚未检测到斗鱼登录，请先在页面内完成登录");
         }
+        return;
+      }
+      if (_blockedByStaleAuth(value, manual: true)) {
         return;
       }
       _done = true;
