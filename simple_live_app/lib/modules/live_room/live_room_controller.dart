@@ -697,22 +697,31 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     // 地址过期都很常见）会自己跳到下一条，界面线路号一动不动，人看到的就是
     // 「莫名其妙一直在换线路」，而且这段切换根本不经过我们的代码。
     // 回放要留整表（分集靠 jump）。
-    if (isVod.value) {
-      await player.open(Playlist(mediaList));
-    } else {
-      var index = currentLineIndex;
-      if (index < 0 || index >= mediaList.length) {
-        index = 0;
-        currentLineIndex = 0;
-        currentLineInfo.value = "线路1";
+    // open 失败不能让后面的监测全部落空：`setPlayer()` 是 fire-and-forget 的，
+    // 这里抛出的异常没人接，等于这个流再没有任何计时器看着它，界面就只剩转圈。
+    try {
+      if (isVod.value) {
+        await player.open(Playlist(mediaList));
+      } else {
+        var index = currentLineIndex;
+        if (index < 0 || index >= mediaList.length) {
+          index = 0;
+          currentLineIndex = 0;
+          currentLineInfo.value = "线路1";
+        }
+        await player.open(Playlist([mediaList[index]]));
       }
-      await player.open(Playlist([mediaList[index]]));
+    } catch (e, s) {
+      Log.e("打开播放地址失败: $e", s);
     }
     // 有的源从头到尾不进缓冲，等不到 buffering 事件，这里先挂上兜底计时：
     // 30 秒内位置一直不递进、但确实在播，就按稳定处理。
     if (!isVod.value) {
       _armStableTimerIfSettled();
       _startCatchUpWatch();
+      // 卡死监测不能只等 buffering 的状态变化事件，见两个函数里的说明
+      _armStartupGuard();
+      _armStallFromCurrentState();
     }
     _armCompatCheck(isVod.value ? "回放" : "直播");
   }
@@ -1086,6 +1095,9 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
   DateTime? _bufferingSince;
   int _stallRecoveries = 0;
 
+  /// 起播守卫（见 [_armStartupGuard]）：从 open 时刻起算的兜底计时
+  Timer? _startupGuardTimer;
+
   /// 位置真的往前走了才算「这一轮播起来了」。
   ///
   /// 只认 playing 会漏掉一类源：解码器打开、playing=true、但画面停在首帧不动，
@@ -1201,6 +1213,56 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
       _recoverFromStall(speed);
     });
   }
+
+  /// 换地址后按「当前状态」补挂卡死计时。
+  ///
+  /// 自动换线路是从「正在转圈」发起的：buffering 一直是 true，换流之后没有
+  /// false→true 的边沿，`_onBufferingChanged` 根本不会再触发一次。而
+  /// [changePlayLine] 会先把旧计时器清掉，于是换完线路再没有任何人在看这个
+  /// 流——界面就无限转圈，且永远等不到第一次自救。手动换线路通常从稳定态
+  /// 发起，边沿是存在的，所以这个问题只在自动换线时出现。
+  void _armStallFromCurrentState() {
+    if (_disposed || isVod.value) {
+      return;
+    }
+    if (_bufferingSince != null || _stallTimer != null) {
+      return;
+    }
+    if (!player.state.buffering) {
+      return;
+    }
+    _bufferingSince = DateTime.now();
+    _armStallTimer(PlaybackStallPolicy.stallTimeout, _bufferingSince!);
+  }
+
+  /// 起播守卫：换地址后无条件计时一次。
+  ///
+  /// 上面那条补挂依赖 buffering 恰好为 true；还有一种更隐蔽的卡法——播放器
+  /// 既没进缓冲、也没出画面（mpv 卡在建连/解封装，状态位一个都不动），
+  /// 任何事件都不会来。这里从 open 时刻起算，到期仍「没进度、没画面、
+  /// 也没被用户暂停」就按卡死处理，保证最多等一个阈值必定自救一次。
+  void _armStartupGuard() {
+    _startupGuardTimer?.cancel();
+    _startupGuardTimer = Timer(PlaybackStallPolicy.stallTimeout, () {
+      _startupGuardTimer = null;
+      if (_disposed || isVod.value) {
+        return;
+      }
+      final tripped = PlaybackStallPolicy.startupGuardTripped(
+        everAdvanced: _progressWatch.everAdvanced,
+        hasPicture: _hasPicture,
+        playing: player.state.playing,
+      );
+      if (!tripped) {
+        return;
+      }
+      Log.d("起播 ${PlaybackStallPolicy.stallTimeout.inSeconds} 秒仍无进度无画面，按卡死处理");
+      _recoverFromStall(null);
+    });
+  }
+
+  bool get _hasPicture =>
+      (player.state.width ?? 0) > 0 && (player.state.height ?? 0) > 0;
 
   Future<double?> _cacheSpeed() async {
     final platform = player.platform;
@@ -1332,6 +1394,8 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
   void _resetStallState({bool keepRecoveries = false}) {
     _stallTimer?.cancel();
     _stallTimer = null;
+    _startupGuardTimer?.cancel();
+    _startupGuardTimer = null;
     _stableTimer?.cancel();
     _stableTimer = null;
     _bufferingSince = null;

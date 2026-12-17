@@ -35,4 +35,24 @@ class PlaybackStallPolicy {
         speed >= minSpeed &&
         waited < stallTimeout + slowNetworkGrace;
   }
+
+  /// 起播守卫到期时，要不要按卡死恢复
+  ///
+  /// 换地址后什么都没发生（不进缓冲、不出画面、不报位置）是最难发现的一种
+  /// 卡死：任何状态事件都不来，只能靠 open 时刻起算的计时。判定要放过三类
+  /// 正常情况——已经在报位置（交给常规卡死判定）、已经出了画面（只是这个
+  /// 源不报 position）、用户自己暂停了。
+  static bool startupGuardTripped({
+    required bool everAdvanced,
+    required bool hasPicture,
+    required bool playing,
+  }) {
+    if (everAdvanced) {
+      return false;
+    }
+    if (hasPicture) {
+      return false;
+    }
+    return playing;
+  }
 }
