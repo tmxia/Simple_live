@@ -153,19 +153,24 @@ class HuyaSite implements LiveSite {
       ];
     }
 
-    for (var item in urlData.bitRates) {
-      // H.265 档在后面标出来：这类档是「老式 FLV 里塞裸 HEVC NAL」
-      // （codecId=12 且 exHeader=0，没有 hvcC 配置记录），ffmpeg 的 flv
-      // 解析器只认 Enhanced FLV，拿到的视频流会被判成 unknown，播放器
-      // 解不出任何画面。标出来至少让人知道这一档为什么起不来。
-      final name = item.codecType == 1 ? "${item.name}·H.265" : item.name;
+    // H.265 档直接不出现：这类档是「老式 FLV 里塞裸 HEVC NAL」
+    // （codecId=12 且 exHeader=0，没有 hvcC 配置记录），ffmpeg 的 flv
+    // 解析器只认 Enhanced FLV，实测拉 5.3MB 仍判 codec_name=unknown、
+    // width/height 全是 0——换解码器、换线路都出不了画面。留在档位表里
+    // 只会让人点进去转圈。整张表都是 H.265（极少见）时不能不剔，否则一档不剩。
+    var available =
+        urlData.bitRates.where((item) => item.codecType != 1).toList();
+    if (available.isEmpty) {
+      available = urlData.bitRates;
+    }
+    for (var item in available) {
       qualities.add(LivePlayQuality(
         data: {
           "urls": urlData.lines,
           "bitRate": item.bitRate,
           "codecType": item.codecType,
         },
-        quality: name,
+        quality: item.name,
       ));
     }
 

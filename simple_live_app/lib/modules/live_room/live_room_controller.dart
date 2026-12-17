@@ -718,7 +718,6 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     // 30 秒内位置一直不递进、但确实在播，就按稳定处理。
     if (!isVod.value) {
       _armStableTimerIfSettled();
-      _startCatchUpWatch();
       // 卡死监测不能只等 buffering 的状态变化事件，见两个函数里的说明
       _armStartupGuard();
       _armStallFromCurrentState();
@@ -1311,83 +1310,6 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     if (platform is NativePlayer) {
       try {
         final raw = await platform.getProperty('cache-speed');
-        return double.tryParse(raw.trim());
-      } catch (_) {}
-    }
-    return null;
-  }
-
-  // ---- 直播追帧（缓冲多余时略提倍速）----
-  Timer? _catchUpTimer;
-  bool _catchingUp = false;
-  double _appliedRate = 1.0;
-  final BufferFloor _bufferFloor = BufferFloor();
-
-  /// 每 2 秒量一次「手上还压着多少秒的流」，够多就加速吃掉。
-  /// 只在直播、在播、且不在缓冲时量——缓冲时缓存高是"没在播"造成的，不是延迟。
-  void _startCatchUpWatch() {
-    _catchUpTimer?.cancel();
-    _bufferFloor.clear();
-    _catchingUp = false;
-    // 换流后倍速不会自动回到 1.0，必须显式复位，否则新线路一开播就是 1.2 倍
-    if (_appliedRate != 1.0) {
-      _appliedRate = 1.0;
-      player.setRate(1.0);
-    }
-    _catchUpTimer = Timer.periodic(
-      const Duration(seconds: 2),
-      (_) => _tickCatchUp(),
-    );
-  }
-
-  void _stopCatchUpWatch({bool restoreRate = true}) {
-    _catchUpTimer?.cancel();
-    _catchUpTimer = null;
-    _bufferFloor.clear();
-    _catchingUp = false;
-    if (restoreRate && _appliedRate != 1.0) {
-      _appliedRate = 1.0;
-      player.setRate(1.0);
-    }
-  }
-
-  Future<void> _tickCatchUp() async {
-    if (_disposed || isVod.value) {
-      return;
-    }
-    if (!player.state.playing || player.state.buffering) {
-      _bufferFloor.clear();
-      _applyCatchUpRate(1.0, 0);
-      return;
-    }
-    final ahead = await _bufferAheadSeconds();
-    if (ahead == null) {
-      return;
-    }
-    _bufferFloor.add(ahead);
-    // HLS 整段到达时缓冲会跳高，用窗口谷底判断才是稳定延迟
-    final floor = _bufferFloor.floor() ?? ahead;
-    final r = CatchUpPolicy.decide(ahead: floor, catchingUp: _catchingUp);
-    _catchingUp = r.catchingUp;
-    _applyCatchUpRate(r.rate, floor);
-  }
-
-  void _applyCatchUpRate(double rate, double ahead) {
-    if ((rate - _appliedRate).abs() < 0.01) {
-      return;
-    }
-    Log.d("追帧倍速 ${_appliedRate.toStringAsFixed(2)}→"
-        "${rate.toStringAsFixed(2)}（缓冲 ${ahead.toStringAsFixed(1)}s）");
-    _appliedRate = rate;
-    player.setRate(rate);
-  }
-
-  /// mpv 的 demuxer-cache-duration（秒），即已缓存但还没播出去的量
-  Future<double?> _bufferAheadSeconds() async {
-    final platform = player.platform;
-    if (platform is NativePlayer) {
-      try {
-        final raw = await platform.getProperty('demuxer-cache-duration');
         return double.tryParse(raw.trim());
       } catch (_) {}
     }
@@ -2480,7 +2402,6 @@ ${error?.stackTrace}''');
     _bufferingSubscription?.cancel();
     _pictureLogSubscription?.cancel();
     _positionSubscription?.cancel();
-    _stopCatchUpWatch();
     _resetStallState();
     super.onClose();
   }
