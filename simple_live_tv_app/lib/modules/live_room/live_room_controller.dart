@@ -570,15 +570,74 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     await prepareStream([url], vod: isVod.value);
     _pictureGuard.opened();
 
-    await player.open(
-      Media(
-        url,
-        httpHeaders: playHeaders,
-      ),
-    );
+    // open 失败不能让后面的监测全部落空：setPlayer 是 fire-and-forget 的，
+    // 这里抛出的异常没人接，这个流就再没有计时器看着它，界面只剩转圈。
+    try {
+      await player.open(
+        Media(
+          url,
+          httpHeaders: playHeaders,
+        ),
+      );
+    } catch (e, s) {
+      Log.e("打开播放地址失败: $e", s);
+    }
+    if (!isVod.value) {
+      _armStartupGuard();
+      _armStallFromCurrentState();
+    }
 
     Log.d("播放链接\r\n：$url");
   }
+
+  /// 虎牙 H.265 档退档。
+  ///
+  /// 虎牙的原画档常是 H.265（老式 FLV，视频 codecId=12）。电视的硬件解码器
+  /// 未必支持，且不支持时没有明确报错——只是永远没有画面，换线路也一样，
+  /// 因为问题在编码不在 CDN。这种情况退到同房间最好的 H.264 档。
+  bool _tryFallbackFromHevc() {
+    if (site.id != "huya" || isVod.value) {
+      return false;
+    }
+    if (currentQuality < 0 || currentQuality >= qualites.length) {
+      return false;
+    }
+    if (_codecTypeOf(qualites[currentQuality]) != 1) {
+      return false;
+    }
+    final candidates = <int>[];
+    for (var i = 0; i < qualites.length; i++) {
+      if (i != currentQuality && _codecTypeOf(qualites[i]) != 1) {
+        candidates.add(i);
+      }
+    }
+    if (candidates.isEmpty) {
+      return false;
+    }
+    // 退到「同房间最好的 H.264 档」，不能随手挑到流畅档。
+    // 虎牙原画的 bitRate 是 0，按约定它比任何带码率的档都高。
+    int score(int i) {
+      final br =
+          int.tryParse(qualites[i].data["bitRate"]?.toString() ?? "") ?? 0;
+      return br == 0 ? 1 << 30 : br;
+    }
+
+    candidates.sort((a, b) => score(b).compareTo(score(a)));
+    final idx = candidates.first;
+    final name = qualites[idx].quality;
+    Log.d("H.265 档起不来，自动退到「$name」");
+    SmartDialog.showToast("当前清晰度是 H.265，播放器解不出来，已切换到「$name」");
+    currentQuality = idx;
+    currentQualityInfo.value = name;
+    mediaErrorRetryCount = 0;
+    _stallRecoveries = 0;
+    _failedLines.clear();
+    getPlayUrl();
+    return true;
+  }
+
+  static int _codecTypeOf(LivePlayQuality q) =>
+      int.tryParse(q.data["codecType"]?.toString() ?? "") ?? 0;
 
   // ------- B 站 HLS 本机中转 -------
   DateTime? _relayRestartAt;
@@ -715,7 +774,14 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     // 旧逻辑走到最后一条线路就把 liveStatus 置 false，房间瞬间变成「未开播」。
     if (mediaErrorRetryCount < 1) {
       mediaErrorRetryCount += 1;
-      Log.d("播放中断，当前线路重试一次");
+      // 虎牙：CDN 掐连接时旧签名往往已经跟连接一起作废，重开旧地址只会
+      // 403 一次再被记成坏线路。所以先换新签名、留在本线路。
+      if (_claimBreakRefresh() && await _refreshPlayUrlAndResume()) {
+        Log.d("播放中断，已用新签名在同一条线路上恢复");
+        setPlayer();
+        return;
+      }
+      Log.d("播放中断，重开当前线路");
       setPlayer();
       return;
     }
@@ -756,6 +822,32 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
 
   /// 这一批播放地址的取流时间（算 expire 用）
   DateTime? _urlFetchedAt;
+
+  /// 上次「断流即重取」的时刻，见 [_claimBreakRefresh]
+  DateTime? _breakRefreshAt;
+
+  /// 这次断流是否值得「先换新签名」，而不是先重开旧地址。
+  ///
+  /// 虎牙的直链签名跟着连接一起作废（`wsTime` 只有 300 秒，CDN 还会主动
+  /// 掐连接），重放旧签名只会 403，然后这条线路被记成坏的——电视上表现
+  /// 就是「隔一阵就自动换线路、越换越少」。斗鱼这类长有效期直链重开旧
+  /// 地址更快，不跟。H.265 档起不来是解码器的事，交给退档。
+  bool _claimBreakRefresh() {
+    if (isVod.value || playUrls.isEmpty || _isHevcQuality) {
+      return false;
+    }
+    if (!PlaybackBreakPolicy.preferFreshUrlOnBreak(site.id)) {
+      return false;
+    }
+    final last = _breakRefreshAt;
+    if (last != null &&
+        DateTime.now().difference(last) <
+            PlaybackBreakPolicy.breakRefreshCooldown) {
+      return false;
+    }
+    _breakRefreshAt = DateTime.now();
+    return true;
+  }
 
   /// 是否正在重新取流，避免并发
   bool _refreshingPlayUrl = false;
@@ -821,6 +913,8 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
   StreamSubscription<bool>? _bufferingSubscription;
   Timer? _stallTimer;
   Timer? _stableTimer;
+  Timer? _stallCreditTimer;
+  Timer? _startupGuardTimer;
   DateTime? _bufferingSince;
   int _stallRecoveries = 0;
   bool _stallDisposed = false;
@@ -834,6 +928,7 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
       _stallTimer = null;
       _bufferingSince = null;
       if (player.state.playing) {
+        _armStallCreditTimer();
         _armStableTimer();
       }
       return;
@@ -842,6 +937,8 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     if (!player.state.playing) {
       return;
     }
+    _stallCreditTimer?.cancel();
+    _stallCreditTimer = null;
     _bufferingSince ??= DateTime.now();
     _armStallTimer(PlaybackStallPolicy.stallTimeout, _bufferingSince!);
   }
@@ -880,7 +977,16 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
 
   void _recoverFromStall(double? speed) {
     if (_stallRecoveries >= PlaybackStallPolicy.maxRecoveriesPerPlaylist) {
+      // 以前这里只写日志：界面上就是无限转圈、什么都不说。若当前档是 H.265
+      // 而电视解不动，换多少条线路都一样，退档才是唯一出路。
+      if (_tryFallbackFromHevc()) {
+        return;
+      }
       Log.d("卡死自动恢复已达上限，等待用户手动刷新");
+      if (errorMsg.value.isEmpty) {
+        errorMsg.value = "直播流一直加载不出来，请手动刷新或切换线路";
+        SmartDialog.showToast("直播流一直加载不出来，请刷新或切换线路");
+      }
       return;
     }
     _stallRecoveries++;
@@ -901,9 +1007,89 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     });
   }
 
+  /// 自救次数的归还通道。
+  ///
+  /// 不能只靠 [_armStableTimer]：它要求「不缓冲且playing」，而转圈时缓冲一直
+  /// 是真，永远挂不上。于是三次用尽后彻底躺平，表现就是无限转圈、再不救。
+  void _armStallCreditTimer() {
+    _stallCreditTimer?.cancel();
+    _stallCreditTimer = Timer(PlaybackStallPolicy.stableDuration, () {
+      _stallRecoveries = 0;
+    });
+  }
+
+  /// 起播守卫：开流后无条件计时一次。
+  ///
+  /// 电视上最常见的一种卡法是「没有画面、也不进缓冲」——mpv 卡在建连或
+  /// 解封装，任何状态事件都不来，只看 buffering 的回调就永远发现不了。
+  void _armStartupGuard() {
+    _startupGuardTimer?.cancel();
+    _startupGuardTimer = Timer(_startupGuardTimeout, () {
+      _startupGuardTimer = null;
+      if (_stallDisposed || isVod.value) {
+        return;
+      }
+      if (_hasPicture) {
+        return;
+      }
+      if (!player.state.playing) {
+        return;
+      }
+      // H.265 档不必走「重试→换线→重新取流」那一圈：这类档的封装 ffmpeg
+      // 就解不出来，换多少条线路都一样，直接退到能播的档
+      if (_isHevcQuality && _tryFallbackFromHevc()) {
+        return;
+      }
+      Log.d("起播 ${_startupGuardTimeout.inSeconds} 秒仍无画面，按卡死处理");
+      _recoverFromStall(null);
+    });
+  }
+
+  /// H.265 档给更短的起播耐心：起不来是确定性的，等满 20 秒只是多转一圈
+  Duration get _startupGuardTimeout => _isHevcQuality
+      ? const Duration(seconds: 8)
+      : PlaybackStallPolicy.stallTimeout;
+
+  /// 当前档是不是虎牙的 H.265 档
+  bool get _isHevcQuality {
+    if (site.id != Constant.kHuya || isVod.value) {
+      return false;
+    }
+    if (currentQuality < 0 || currentQuality >= qualites.length) {
+      return false;
+    }
+    return _codecTypeOf(qualites[currentQuality]) == 1;
+  }
+
+  bool get _hasPicture =>
+      (player.state.width ?? 0) > 0 && (player.state.height ?? 0) > 0;
+
+  /// 换地址后按当前状态补挂卡死计时。
+  ///
+  /// 自动换线是从「正在转圈」发起的，buffering 一直是 true，换流后没有
+  /// false→true 的边沿，[_onBufferingChanged] 不会再触发；而 [_resetStallState]
+  /// 已经把旧计时器清掉，换完就没人看着这个流了。
+  void _armStallFromCurrentState() {
+    if (_stallDisposed || isVod.value) {
+      return;
+    }
+    if (_bufferingSince != null || _stallTimer != null) {
+      return;
+    }
+    if (!player.state.buffering) {
+      return;
+    }
+    _bufferingSince = DateTime.now();
+    _armStallTimer(PlaybackStallPolicy.stallTimeout, _bufferingSince!);
+  }
+
   void _resetStallState({bool keepRecoveries = false}) {
     _stallTimer?.cancel();
     _stallTimer = null;
+    _startupGuardTimer?.cancel();
+    _startupGuardTimer = null;
+    _stallCreditTimer?.cancel();
+    _stallCreditTimer = null;
     _stableTimer?.cancel();
     _stableTimer = null;
     _bufferingSince = null;
@@ -914,6 +1100,15 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
 
   @override
   void mediaError(String error) async {
+    // 虎牙断流大多是 CDN 掐连接，旧签名一起作废：前两次「重开旧地址」
+    // 注定白等两个来回（约 2 秒黑屏 + 两次失败），先换新签名直接回来。
+    if (_claimBreakRefresh()) {
+      mediaErrorRetryCount = 0;
+      if (await _refreshPlayUrlAndResume()) {
+        Log.d("播放失败，已用新签名在同一条线路上恢复");
+        return;
+      }
+    }
     if (mediaErrorRetryCount < 2) {
       Log.d("播放失败，尝试第${mediaErrorRetryCount + 1}次刷新");
       if (mediaErrorRetryCount == 1) {
@@ -937,6 +1132,9 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
       if (stillLive != false) {
         Log.d("播放失败但房间未确认下播(stillLive=$stillLive)");
       }
+      if (_tryFallbackFromHevc()) {
+        return;
+      }
       errorMsg.value = "播放失败";
       SmartDialog.showToast("播放失败:$error");
     } else {
@@ -951,6 +1149,9 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
       _endRecoveries++;
       mediaErrorRetryCount = 0;
       if (_endRecoveries <= 3 && await _refreshPlayUrlAndResume()) {
+        return;
+      }
+      if (_tryFallbackFromHevc()) {
         return;
       }
       errorMsg.value = "播放失败";

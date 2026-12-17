@@ -105,7 +105,10 @@ extension DouyuWebSecApi on DouyuSite {
       lastWebError = "密钥获取失败";
       return null;
     }
-    final ts = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    // tt 是签进 auth 里的时间戳，服务端会按自己的钟校验：设备时钟漂了就被
+    // 判「时间戳错误」。用斗鱼那边的钟（HttpClient 顺手记的 Date）算。
+    final ts =
+        ServerClock.now("www.douyu.com").millisecondsSinceEpoch ~/ 1000;
     final auth = _webSecAuth(key, roomId, ts);
     final body = "enc_data=${key["enc_data"]}"
         "&tt=$ts"

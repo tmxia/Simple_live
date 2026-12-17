@@ -154,13 +154,18 @@ class HuyaSite implements LiveSite {
     }
 
     for (var item in urlData.bitRates) {
+      // H.265 档在后面标出来：这类档是「老式 FLV 里塞裸 HEVC NAL」
+      // （codecId=12 且 exHeader=0，没有 hvcC 配置记录），ffmpeg 的 flv
+      // 解析器只认 Enhanced FLV，拿到的视频流会被判成 unknown，播放器
+      // 解不出任何画面。标出来至少让人知道这一档为什么起不来。
+      final name = item.codecType == 1 ? "${item.name}·H.265" : item.name;
       qualities.add(LivePlayQuality(
         data: {
           "urls": urlData.lines,
           "bitRate": item.bitRate,
           "codecType": item.codecType,
         },
-        quality: item.name,
+        quality: name,
       ));
     }
 
@@ -240,7 +245,11 @@ class HuyaSite implements LiveSite {
     var platformId = int.tryParse(mapAnti["t"]?.first ?? "0");
 
     bool isWap = platformId == 103;
-    var clacStartTime = DateTime.now().millisecondsSinceEpoch;
+    // seqid 里的毫秒时间和 wsTime 是同一次签发里的一对，服务端会比对。
+    // 设备时钟漂了，两者就对不上（表现为取流 403 / 播放中忽然被掐断），
+    // 所以按虎牙那边的钟算。
+    var clacStartTime =
+        ServerClock.now("www.huya.com").millisecondsSinceEpoch;
 
     var seqId = presenterUid + clacStartTime;
     final secretHash =

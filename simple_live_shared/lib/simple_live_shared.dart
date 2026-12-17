@@ -17,6 +17,7 @@ export 'src/services/signalr_service.dart';
 export 'src/services/playback_stall_policy.dart';
 export 'src/services/playback_progress_watch.dart';
 export 'src/services/playback_catch_up.dart';
+export 'src/services/playback_break_policy.dart';
 export 'src/services/stream_tuning.dart';
 export 'src/services/video_stats_reader.dart';
 export 'src/services/bili_hls_relay.dart';

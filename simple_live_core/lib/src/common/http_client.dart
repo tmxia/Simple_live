@@ -1,5 +1,6 @@
 import 'package:dio/dio.dart';
 import 'package:simple_live_core/src/common/core_error.dart';
+import 'package:simple_live_core/src/common/server_clock.dart';
 
 import 'custom_interceptor.dart';
 
@@ -20,6 +21,19 @@ class HttpClient {
         sendTimeout: const Duration(seconds: 20),
       ),
     );
+    dio.interceptors.add(InterceptorsWrapper(
+      // 顺手记下服务器时间：斗鱼签名把时间签进去，设备时钟不准会直接被拒。
+      // 这里不额外发请求，只搬运已经到手的 Date 头。
+      onResponse: (response, handler) {
+        var uri = response.requestOptions.uri;
+        ServerClock.note(
+          uri.host,
+          response.headers.value('date'),
+          age: response.headers.value('age'),
+        );
+        handler.next(response);
+      },
+    ));
     dio.interceptors.add(CustomInterceptor());
   }
 

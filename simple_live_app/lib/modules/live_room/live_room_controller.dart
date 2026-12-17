@@ -514,12 +514,12 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     currentQualityInfo.value = qualites[currentQuality].quality;
     currentLineInfo.value = "";
     currentLineIndex = -1;
-    var playUrl;
+    late LivePlayUrl playUrl;
     try {
       playUrl = await loadSite.liveSite
           .getPlayUrls(detail: detail.value!, quality: qualites[currentQuality]);
     } catch (e) {
-      print("拉取播放地址异常: $e");
+      Log.d("拉取播放地址异常: $e");
       SmartDialog.showToast("获取播放地址失败，请尝试切换线路");
       return;
     }
@@ -722,6 +722,10 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
       // 卡死监测不能只等 buffering 的状态变化事件，见两个函数里的说明
       _armStartupGuard();
       _armStallFromCurrentState();
+      // 每次开流都重排一次续期/静默刷新：mediaError 一进来就先 cancel 掉了
+      // 定时器，而它的重试路径（setPlayer）不经过 getPlayUrl，不在这里补就
+      // 永远不会再安排下一次刷新
+      _scheduleUrlRefresh();
     }
     _armCompatCheck(isVod.value ? "回放" : "直播");
   }
@@ -928,9 +932,25 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     // 直播里播放器「自然结束」绝大多数是 CDN 断流 / 地址过期，不是主播下播。
     // 旧逻辑走到最后一条线路就把 liveStatus 置 false，房间会瞬间变成「未开播」，
     // 而主播其实还在播——这就是「播着播着停掉、显示未开播」的来源。
+    //
+    // 地址已经过了服务端有效期时，重开这条线路必然 403（虎牙实测三条 CDN
+    // 全 403），这一步纯属空转：直接重新取流，少一次黑屏。
+    if (_currentUrlExpired) {
+      Log.d("当前线路地址已过期，跳过重试直接重新取流");
+      mediaErrorRetryCount = 0;
+      if (await _refreshPlayUrlAndResume()) {
+        return;
+      }
+    }
     if (mediaErrorRetryCount < 1) {
       mediaErrorRetryCount += 1;
-      Log.d("播放中断，当前线路重试一次");
+      // 虎牙：CDN 会主动掐长连接，而旧签名往往随连接一起作废，重开旧地址
+      // 只会 403 一次再被记成坏线路。所以先换新签名、留在本线路。
+      if (_claimBreakRefresh() && await _refreshPlayUrlAndResume()) {
+        Log.d("播放中断，已用新签名在同一条线路上恢复");
+        return;
+      }
+      Log.d("播放中断，重开当前线路");
       await initPlaylist();
       _scheduleUrlRefresh();
       return;
@@ -1243,7 +1263,7 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
   /// 也没被用户暂停」就按卡死处理，保证最多等一个阈值必定自救一次。
   void _armStartupGuard() {
     _startupGuardTimer?.cancel();
-    _startupGuardTimer = Timer(PlaybackStallPolicy.stallTimeout, () {
+    _startupGuardTimer = Timer(_startupGuardTimeout, () {
       _startupGuardTimer = null;
       if (_disposed || isVod.value) {
         return;
@@ -1256,9 +1276,31 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
       if (!tripped) {
         return;
       }
-      Log.d("起播 ${PlaybackStallPolicy.stallTimeout.inSeconds} 秒仍无进度无画面，按卡死处理");
+      // H.265 档不必走「重试→换线→重新取流」那一圈：这类档的封装 ffmpeg
+      // 就解不出来，换多少条线路都一样，直接退到能播的档
+      if (_isHevcQuality && _tryFallbackFromHevc()) {
+        return;
+      }
+      Log.d("起播 ${_startupGuardTimeout.inSeconds} 秒仍无进度无画面，按卡死处理");
       _recoverFromStall(null);
     });
+  }
+
+  /// H.265 档给更短的起播耐心：这类档起不来是确定性的，等满 20 秒只是让
+  /// 人多看一圈转圈
+  Duration get _startupGuardTimeout => _isHevcQuality
+      ? const Duration(seconds: 8)
+      : PlaybackStallPolicy.stallTimeout;
+
+  /// 当前档是不是虎牙的 H.265 档
+  bool get _isHevcQuality {
+    if (site.id != Constant.kHuya || isVod.value) {
+      return false;
+    }
+    if (currentQuality < 0 || currentQuality >= qualites.length) {
+      return false;
+    }
+    return _codecTypeOf(qualites[currentQuality]) == 1;
   }
 
   bool get _hasPicture =>
@@ -1426,6 +1468,9 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
   /// 上一次成功换源的时间：换源瞬间旧流会报一次「播放结束」，要放过
   DateTime? _lastUrlRefreshAt;
 
+  /// 上次「断流即重取」的时刻，见 [_claimBreakRefresh]
+  DateTime? _breakRefreshAt;
+
   /// 「播放结束但房间仍在播」的连续重连次数
   int _endRecoveries = 0;
 
@@ -1463,13 +1508,6 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     if (_disposed || isVod.value || playUrls.isEmpty || currentLineIndex < 0) {
       return;
     }
-    // 虎牙 flv 地址里的 wsTime 只约束「握手」：实测同一个只有 5 分钟有效期的地址，
-    // 建立连接后可以连续拉 296MB / 7 分钟不断流。按有效期主动重开播放器，
-    // 等于每 2~3 分钟把正在播的流打断一次，还会和 mediaEnd 抢跑（见下面「未开播」）。
-    // 所以虎牙不做主动续期，真断流交给 mediaError / mediaEnd 的重新取流。
-    if (site.id == Constant.kHuya) {
-      return;
-    }
     var index = currentLineIndex.clamp(0, playUrls.length - 1);
     var fetchedAt = _urlFetchedAt ?? DateTime.now();
     var expiresAt = LiveStreamExpiry.expiresAt(
@@ -1484,6 +1522,27 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     // 已过期或参数损坏的交给真实故障恢复，不构造「每 20 秒换源」的死循环
     if (lifetime <= Duration.zero) {
       Log.d("直播地址期限已过，不安排周期性换源");
+      return;
+    }
+    // 虎牙 flv 地址的 wsTime 严格等于签发时刻 + 300 秒，过期后新连接一律 403
+    // （实测 AL / HS / TX 三条 CDN 全部 403，没有宽限）。但已经建立的连接常常
+    // 能撑过这个点（实测 261s / 300s 才被服务端关闭），主动重开反而会把正在
+    // 播的流打断。所以这里只静默换掉地址池：不动当前连接，等它被 CDN 关掉或
+    // 用户换线时，用的就是新鲜地址。
+    if (site.id == Constant.kHuya) {
+      var kunLead = Duration(seconds: (lifetime.inSeconds ~/ 3).clamp(30, 120));
+      var kunDelay = expiresAt.subtract(kunLead).difference(DateTime.now());
+      if (kunDelay <= Duration.zero) {
+        return;
+      }
+      Log.d("安排 ${kunDelay.inSeconds} 秒后静默刷新虎牙地址池");
+      _urlRefreshTimer = Timer(kunDelay, () {
+        if (_disposed || isVod.value) {
+          return;
+        }
+        Log.d("虎牙地址池静默刷新触发");
+        _silentRefreshPool();
+      });
       return;
     }
     var lead = Duration(seconds: (lifetime.inSeconds ~/ 2).clamp(30, 300));
@@ -1504,6 +1563,102 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
   void _cancelUrlRefresh() {
     _urlRefreshTimer?.cancel();
     _urlRefreshTimer = null;
+  }
+
+  /// 当前线路地址是否已过服务端有效期。
+  /// 过期地址重试必然 403，重试和换线都是空转，应该直接重新取流。
+  bool get _currentUrlExpired {
+    if (playUrls.isEmpty || currentLineIndex < 0) {
+      return false;
+    }
+    var index = currentLineIndex.clamp(0, playUrls.length - 1);
+    var expiresAt = LiveStreamExpiry.expiresAt(
+      playUrls[index],
+      siteId: site.id,
+      fetchedAt: _urlFetchedAt ?? DateTime.now(),
+    );
+    return expiresAt != null && !expiresAt.isAfter(DateTime.now());
+  }
+
+  /// 这次断流是否值得「先换新签名」，而不是先重开旧地址。
+  ///
+  /// 只对签名寿命以分钟计的站点（虎牙）成立：它的地址跟着连接一起作废，
+  /// 重放旧签名只会 403 一次，然后这条线路就被记成坏的——「老是自动换
+  /// 线路、可用线路越换越少」就是这么来的。斗鱼这类长有效期直链重开旧
+  /// 地址更快，也不吃它 V1 接口的房间级频次限制，不跟。
+  ///
+  /// H.265 档起不来是解码器的事，换多少次签名都一样，交给退档逻辑。
+  /// 冷却期挡住「重取成功但流仍播不了」的空转。
+  bool _claimBreakRefresh() {
+    if (isVod.value || playUrls.isEmpty || _isHevcQuality) {
+      return false;
+    }
+    if (!PlaybackBreakPolicy.preferFreshUrlOnBreak(site.id)) {
+      return false;
+    }
+    final last = _breakRefreshAt;
+    if (last != null &&
+        DateTime.now().difference(last) <
+            PlaybackBreakPolicy.breakRefreshCooldown) {
+      return false;
+    }
+    _breakRefreshAt = DateTime.now();
+    return true;
+  }
+
+  /// 静默刷新地址池：只换 `playUrls`，不动正在播的连接。
+  ///
+  /// 虎牙这种「地址 5 分钟过期、但已建立的连接能撑更久」的平台只能这么做：
+  /// 主动重开会把正在播的流打断，不刷新又会在下一次 CDN 断流时撞上废地址。
+  /// 刷新后按 host+path 找到当前线路在新池里的位置，避免线路号乱跳。
+  Future<void> _silentRefreshPool() async {
+    if (_refreshingPlayUrl || _disposed || isVod.value) {
+      return;
+    }
+    if (detail.value == null || qualites.isEmpty || currentQuality < 0) {
+      return;
+    }
+    _refreshingPlayUrl = true;
+    final keepIdentity = currentLineIndex >= 0 && currentLineIndex < playUrls.length
+        ? _lineIdentity(playUrls[currentLineIndex])
+        : "";
+    try {
+      var playUrl = await site.liveSite.getPlayUrls(
+        detail: detail.value!,
+        quality: qualites[currentQuality],
+      );
+      if (playUrl.urls.isEmpty) {
+        throw CoreError("静默刷新返回空地址");
+      }
+      playUrls.value = playUrl.urls;
+      playHeaders = playUrl.headers;
+      _urlFetchedAt = DateTime.now();
+      _failedLines.clear();
+      var idx = playUrl.urls.indexWhere((u) => _lineIdentity(u) == keepIdentity);
+      if (idx >= 0) {
+        currentLineIndex = idx;
+      } else if (currentLineIndex >= playUrl.urls.length) {
+        currentLineIndex = playUrl.urls.length - 1;
+      }
+      currentLineInfo.value = "线路${currentLineIndex + 1}";
+      Log.d("虎牙地址池已静默刷新，${playUrl.urls.length} 条线路，"
+          "当前线路=${currentLineIndex + 1}");
+      _scheduleUrlRefresh();
+    } catch (e) {
+      Log.d("地址池静默刷新失败: $e");
+      // 失败不能就此罢手：过一会儿再试，否则池子会一直停在废地址上
+      if (!_disposed && !isVod.value) {
+        _urlRefreshTimer?.cancel();
+        _urlRefreshTimer = Timer(const Duration(seconds: 20), () {
+          if (_disposed || isVod.value) {
+            return;
+          }
+          _silentRefreshPool();
+        });
+      }
+    } finally {
+      _refreshingPlayUrl = false;
+    }
   }
 
   /// 保持当前画质与线路重新取流并续播。
@@ -1584,7 +1739,25 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
       return;
     }
 
+    // 地址已过期：同线路重试和换线路都是拿废地址打空转（虎牙实测过期后
+    // 所有 CDN 一律 403），直接重新取流，少一次黑屏
+    if (_currentUrlExpired) {
+      Log.d("当前线路地址已过期，跳过重试直接重新取流");
+      mediaErrorRetryCount = 0;
+      if (await _refreshPlayUrlAndResume()) {
+        return;
+      }
+    }
+
     // 1) 同一条线路先重试 1 次，覆盖网络抖动
+    //    虎牙例外：CDN 掐连接时旧签名多半已废，先用新签名留在本线路
+    if (_claimBreakRefresh()) {
+      mediaErrorRetryCount = 0;
+      if (await _refreshPlayUrlAndResume()) {
+        Log.d("播放失败，已用新签名在同一条线路上恢复");
+        return;
+      }
+    }
     if (mediaErrorRetryCount < 1) {
       mediaErrorRetryCount++;
       Log.d("播放失败，当前线路重试 1 次: $error");
@@ -1659,7 +1832,7 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     final idx = candidates.first;
     final name = qualites[idx].quality;
     Log.d("H.265 档恢复失败，自动退到「$name」");
-    SmartDialog.showToast("当前档解码失败，已切换到「$name」");
+    SmartDialog.showToast("当前清晰度是 H.265，播放器解不出来，已切换到「$name」");
     currentQuality = idx;
     _recoveryRounds = 0;
     mediaErrorRetryCount = 0;
