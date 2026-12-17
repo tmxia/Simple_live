@@ -38,10 +38,16 @@ mixin PlayerMixin {
         .setValue(LocalStorageService.kShowVideoStats, value);
   }
 
+  /// 通用参数是否已写进**当前这个**播放器实例：换线路/换清晰度不再重写一遍，
+  /// 底层播放器硬重建（_createPlayer）时复位
+  bool _baseTuningApplied = false;
+
   /// 播放器实例
   late var player = _createPlayer();
 
   Player _createPlayer() {
+    // 换了一个播放器实例，通用参数得重写一遍
+    _baseTuningApplied = false;
     return Player(
       configuration: PlayerConfiguration(
         title: "Simple Live Player",
@@ -59,21 +65,24 @@ mixin PlayerMixin {
   /// 初始化播放器：先写端内自定的输出参数（ao），再按 shared 的参数表写通用项
   Future<void> initializePlayer() async {
     var pp = player.platform as NativePlayer;
-    
-    if (AppSettingsController.instance.customPlayerOutput.value) {
-      if (player.platform is NativePlayer) {
+
+    if (!_baseTuningApplied) {
+      if (AppSettingsController.instance.customPlayerOutput.value) {
         await (player.platform as dynamic).setProperty(
           'ao',
           AppSettingsController.instance.audioOutputDriver.value,
         );
       }
-    }
-    
-    for (var e in StreamTuning.baseOptions(
-      lowEnd: Platform.numberOfProcessors <= 4,
-      android: Platform.isAndroid,
-    ).entries) {
-      await pp.setProperty(e.key, e.value);
+
+      // 键值互不依赖，逐条 await 等于把二十来次平台通道往返串起来，全部压在
+      // open 之前。并发写省下的就是起播前白等的那段时间
+      await Future.wait(
+        StreamTuning.baseOptions(
+          lowEnd: Platform.numberOfProcessors <= 4,
+          android: Platform.isAndroid,
+        ).entries.map((e) => pp.setProperty(e.key, e.value)),
+      );
+      _baseTuningApplied = true;
     }
 
     // 音量增强：先放开 mpv 的音量上限，后面 setVolume 超过 100 才不会被截
@@ -95,9 +104,12 @@ mixin PlayerMixin {
       }
       final pp = player.platform as NativePlayer;
       final hls = StreamTuning.isHls(urls);
-      for (var e in StreamTuning.streamOptions(hls: hls).entries) {
-        await pp.setProperty(e.key, e.value);
-      }
+      // 同上：这些键互不依赖，并发写，别把通道往返串成一条队
+      await Future.wait(
+        StreamTuning.streamOptions(hls: hls)
+            .entries
+            .map((e) => pp.setProperty(e.key, e.value)),
+      );
     } catch (e) {
       Log.logPrint("applyStreamTuning: $e");
     }

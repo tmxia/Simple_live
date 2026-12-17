@@ -33,6 +33,8 @@ mixin PlayerMixin {
   late var player = _createPlayer();
 
   Player _createPlayer() {
+    // 换了一个播放器实例，通用参数得重写一遍
+    _baseTuningApplied = false;
     return Player(
       configuration: PlayerConfiguration(
         title: "Simple Live Player",
@@ -50,15 +52,25 @@ mixin PlayerMixin {
   /// TV 端此前缺过 mediacodec-surface-iostream（Android 零拷贝直贴 Surface）、
   /// back-bytes 上限、探测大小与 cache-pause-wait，大码率直播（抖音原画）
   /// 更容易掉帧——这类「一端有、一端没有」的走样以后不会再出现。
+  /// 通用参数是否已写进**当前这个**播放器实例：换线路/换清晰度不再重写一遍，
+  /// 底层播放器硬重建（_createPlayer）时复位
+  bool _baseTuningApplied = false;
+
   Future<void> initializePlayer() async {
     var pp = player.platform as NativePlayer;
 
-    for (var e in StreamTuning.baseOptions(
-      lowEnd: Platform.numberOfProcessors <= 4,
-      android: Platform.isAndroid,
-    ).entries) {
-      await pp.setProperty(e.key, e.value);
+    if (_baseTuningApplied) {
+      return;
     }
+    // 键值互不依赖，逐条 await 等于把二十来次平台通道往返串起来。电视上单次
+    // 往返十几毫秒，光写参数就要几百毫秒，都压在 open 之前 → 起播白等
+    await Future.wait(
+      StreamTuning.baseOptions(
+        lowEnd: Platform.numberOfProcessors <= 4,
+        android: Platform.isAndroid,
+      ).entries.map((e) => pp.setProperty(e.key, e.value)),
+    );
+    _baseTuningApplied = true;
   }
 
   /// 写进 mpv 的解码器。真正的生效值靠 hwdec-current 读回核对：
@@ -69,8 +81,13 @@ mixin PlayerMixin {
   /// 否则按流类型补参数时会把 hwdec 又写回硬解
   bool softwareDecodeForced = false;
 
-  /// 零拷贝在这台电视上没生效/失败过就不再试，避免每次开流都白试一遍
-  bool _zeroCopyDisabled = false;
+  /// 零拷贝在这台电视上没生效/失败过就不再试，避免每次开流都白试一遍。
+  /// 记在本地存储里：controller 每个房间新建，只存实例字段等于每次进房都
+  /// 重新试一次零拷贝、再重开一次，不支持的电视反而更慢
+  static const String _kZeroCopyUnsupported = "decoderZeroCopyUnsupported";
+
+  bool _zeroCopyDisabled =
+      LocalStorageService.instance.getValue(_kZeroCopyUnsupported, false);
 
   /// 解码器生效校验计时器（开流 2.5 秒后读一次 hwdec-current）
   Timer? _hwdecCheckTimer;
@@ -93,9 +110,12 @@ mixin PlayerMixin {
       }
       final pp = player.platform as NativePlayer;
       final hls = StreamTuning.isHls(urls);
-      for (var e in StreamTuning.streamOptions(hls: hls).entries) {
-        await pp.setProperty(e.key, e.value);
-      }
+      // 同上：这些键互不依赖，并发写，别把通道往返串成一条队
+      await Future.wait(
+        StreamTuning.streamOptions(hls: hls)
+            .entries
+            .map((e) => pp.setProperty(e.key, e.value)),
+      );
       await _applyHwdec(pp, hls: hls, vod: vod);
     } catch (e) {
       Log.logPrint("applyStreamTuning: $e");
@@ -133,7 +153,13 @@ mixin PlayerMixin {
       target = "no";
     } else if (!Platform.isAndroid) {
       target = "auto-safe";
-    } else if (hls && vod && !_zeroCopyDisabled) {
+    } else if (!_zeroCopyDisabled) {
+      // 直播同样先试零拷贝。copy 通道每帧都要把整帧 YUV 拷回内存再上传纹理，
+      // 电视的 CPU/内存带宽比手机紧得多：起播更慢、60 帧源更容易掉帧。手机端
+      // 一直走的就是零拷贝（media_kit 在 Android 的默认 hwdec=mediacodec），
+      // 这正是「同一个斗鱼源，电视进入正常播放明显比手机慢」的结构性来源。
+      // 起不来时 mpv 会静默退回软解，读回 hwdec-current=no 就降级回 copy，
+      // 判定时机见首帧探测 + _armHwdecCheck 的 3 秒兜底。
       target = "mediacodec";
     } else {
       target = "mediacodec-copy";
@@ -142,7 +168,35 @@ mixin PlayerMixin {
     _currentHwdec = target;
     Log.d("解码器：$target（${hls ? "HLS" : "连续流"}${vod ? "/回放" : "/直播"}）");
     if (target == "mediacodec") {
+      _hwdecProbedOnFirstFrame = false;
       _armHwdecCheck(pp);
+    }
+  }
+
+  /// 首帧到达时读一次 hwdec-current：不支持的电视不必等满 3 秒才降级，
+  /// 少一次「先卡 3 秒、再重开」的等待
+  bool _hwdecProbedOnFirstFrame = false;
+
+  Future<void> _probeHwdecOnFirstFrame() async {
+    if (_embedSurface ||
+        _hwdecProbedOnFirstFrame ||
+        _currentHwdec != "mediacodec") {
+      return;
+    }
+    final pp = player.platform;
+    if (pp is! NativePlayer) {
+      return;
+    }
+    _hwdecProbedOnFirstFrame = true;
+    final actual = await _probeHwdec(pp);
+    if (actual == "mediacodec") {
+      Log.d("零拷贝解码已生效（首帧读回）");
+      _hwdecCheckTimer?.cancel();
+      return;
+    }
+    // 读到空值/别的值多半是上一路解码器还没换下来，交给 3 秒兜底再判
+    if (actual != null && actual == "no") {
+      _degradeZeroCopy(actual);
     }
   }
 
@@ -199,6 +253,7 @@ mixin PlayerMixin {
       return;
     }
     _zeroCopyDisabled = true;
+    LocalStorageService.instance.setValue(_kZeroCopyUnsupported, true);
     _currentHwdec = "mediacodec-copy";
     Log.w("零拷贝没生效（hwdec-current=$actual），退回 mediacodec-copy 并重开");
     (player.platform as NativePlayer)
@@ -217,6 +272,7 @@ mixin PlayerMixin {
     final next = _currentHwdec == "mediacodec" ? "mediacodec-copy" : "no";
     if (next == "mediacodec-copy") {
       _zeroCopyDisabled = true;
+      LocalStorageService.instance.setValue(_kZeroCopyUnsupported, true);
     } else {
       // 连 copy 都起不来就固定软解，别在每次重开时反复试硬解
       softwareDecodeForced = true;
@@ -481,8 +537,9 @@ class PlayerController extends BaseController
       Log.w(
           'width:$event  W:${(player.state.width)}  H:${(player.state.height)}');
       width.value = event ?? 0;
-      
-      
+      if (event != null && event > 0) {
+        _probeHwdecOnFirstFrame();
+      }
     });
     _heightSubscription = player.stream.height.listen((event) {
       Log.w(
