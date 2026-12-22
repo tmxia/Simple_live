@@ -212,24 +212,62 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     }
   }
 
+  /// 取流被限频（斗鱼 `-6 获得流信息出错`）后的退避间隔。
+  ///
+  /// 这个错误是频率类拒绝（窗口约 1~2 分钟）：立刻原地补打只会在同一个
+  /// 窗口里再撞一次、把限流窗口续上。进房命中就按 30s / 45s / 60s 退避
+  /// 自动重试，期间不弹错，重试用尽才提示失败。
+  static const List<Duration> _playQualitesRetryDelays = [
+    Duration(seconds: 30),
+    Duration(seconds: 45),
+    Duration(seconds: 60),
+  ];
+
+  static bool _isPlayRateLimited(Object e) =>
+      e.toString().contains("获得流信息");
+
   /// 初始化播放器
   void getPlayQualites() async {
     final token = _roomToken;
     final loadSite = site;
     qualites.clear();
     currentQuality = -1;
-    try {
-      var playQualites =
-          await loadSite.liveSite.getPlayQualites(detail: detail.value!);
+
+    List<LivePlayQuality>? playQualites;
+    for (var attempt = 0; attempt <= _playQualitesRetryDelays.length; attempt++) {
+      try {
+        playQualites =
+            await loadSite.liveSite.getPlayQualites(detail: detail.value!);
+      } catch (e) {
+        Log.logPrint(e);
+        if (token != _roomToken || isClosed) {
+          return;
+        }
+        if (!_isPlayRateLimited(e) ||
+            attempt >= _playQualitesRetryDelays.length) {
+          SmartDialog.showToast("无法读取播放清晰度");
+          return;
+        }
+        final wait = _playQualitesRetryDelays[attempt];
+        Log.w(
+            "斗鱼取流被限频（获得流信息出错），${wait.inSeconds} 秒后自动重试（${attempt + 1}/${_playQualitesRetryDelays.length}）");
+        await Future.delayed(wait);
+        if (token != _roomToken || isClosed) {
+          return;
+        }
+        continue;
+      }
       if (token != _roomToken || isClosed) {
         return;
       }
+      break;
+    }
 
-      if (playQualites.isEmpty) {
-        SmartDialog.showToast("无法读取播放清晰度");
-        return;
-      }
-      qualites.value = playQualites;
+    if (playQualites == null || playQualites.isEmpty) {
+      SmartDialog.showToast("无法读取播放清晰度");
+      return;
+    }
+    qualites.value = playQualites;
       _watchLatentQualites();
 
       
@@ -271,10 +309,6 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
       }
 
       getPlayUrl();
-    } catch (e) {
-      Log.logPrint(e);
-      SmartDialog.showToast("无法读取播放清晰度");
-    }
   }
 
   /// 站点「档位会迟到」时的补拉：能力来自 core 的 LatentQualitySite，

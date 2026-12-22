@@ -81,23 +81,16 @@ extension DouyuWebSecApi on DouyuSite {
   String _md5Hex(String input) =>
       crypto.md5.convert(utf8.encode(input)).toString();
 
-  /// 走 V1 通道取一次流，成功返回 `data`（结构与 V0 相同），失败返回 null。
+  /// 走 V1 通道只打一枪：成功返回 `data`（结构与 V0 相同），失败返回 null。
   ///
-  /// `-6 获得流信息出错` 是这一路的「频率」错误，不是永久错误：命中后等
-  /// 600ms 补一次，能把刚进房时的偶发拒绝吃掉，又不会把请求数放大成刷屏。
+  /// `-6 获得流信息出错` 是频率类拒绝：命中后原地等 600ms 补一次只会在同一个
+  /// 限流窗口里再撞一次，还把窗口续上。所以这里不重试，由上层按退避节奏
+  /// 重来（App/TV 的 getPlayQualites 会对这个错误做 30s/45s/60s 退避重试）。
   Future<Map<String, dynamic>?> getWebPlayData({
     required String roomId,
     required int rate,
     String cdn = "",
-  }) async {
-    final first = await _postV1(roomId: roomId, rate: rate, cdn: cdn);
-    if (first != null) {
-      return first;
-    }
-    if (!lastWebError.contains("获得流信息")) {
-      return null;
-    }
-    await Future.delayed(const Duration(milliseconds: 600));
+  }) {
     return _postV1(roomId: roomId, rate: rate, cdn: cdn);
   }
 
