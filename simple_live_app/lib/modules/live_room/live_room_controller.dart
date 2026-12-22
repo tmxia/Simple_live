@@ -376,15 +376,20 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     }
   }
 
-  /// 取流被限频（斗鱼 `-6 获得流信息出错`）后的退避间隔。
+  /// 斗鱼 `-6 获得流信息出错` 后的重试间隔。
   ///
-  /// 这个错误是频率类拒绝（窗口约 1~2 分钟）：立刻原地补打只会在同一个
-  /// 窗口里再撞一次、把限流窗口续上。进房命中就按 30s / 45s / 60s 退避
-  /// 自动重试，期间不弹错，重试用尽才提示失败。
+  /// 真机日志（01:33~01:34 同一会话同一 did）：11 次 V1 里有 3 次成功
+  /// （34:06、34:40、34:48），中间夹着失败——这个拒绝是瞬时的，隔一会儿
+  /// 再打就能过，原地立刻补打只会白撞。进房命中后按下面这组间隔持续重试
+  /// 约 2 分钟，期间不弹错，重试用尽才提示失败；换房间/退出房间立即中止。
   static const List<Duration> _playQualitesRetryDelays = [
+    Duration(seconds: 10),
+    Duration(seconds: 10),
+    Duration(seconds: 15),
+    Duration(seconds: 15),
+    Duration(seconds: 20),
+    Duration(seconds: 20),
     Duration(seconds: 30),
-    Duration(seconds: 45),
-    Duration(seconds: 60),
   ];
 
   static bool _isPlayRateLimited(Object e) =>
@@ -414,7 +419,7 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
         }
         final wait = _playQualitesRetryDelays[attempt];
         Log.w(
-            "斗鱼取流被限频（获得流信息出错），${wait.inSeconds} 秒后自动重试（${attempt + 1}/${_playQualitesRetryDelays.length}）");
+            "斗鱼取流被拒（获得流信息出错），${wait.inSeconds} 秒后重试（${attempt + 1}/${_playQualitesRetryDelays.length}）");
         await Future.delayed(wait);
         if (token != _roomToken || isClosed) {
           return;
@@ -540,6 +545,13 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     return qualityLevel;
   }
 
+  /// 取线路阶段是否值得退避重试：和档位阶段同源的 `-6`（V1 被拒后 V0
+  /// 一起失败，core 抛「未获取到任何可用线路」）。
+  static bool _isPlayUrlRetryable(Object e) {
+    final text = e.toString();
+    return text.contains("获得流信息") || text.contains("未获取到任何可用线路");
+  }
+
   void getPlayUrl() async {
     final token = _roomToken;
     final loadSite = site;
@@ -547,20 +559,36 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     currentQualityInfo.value = qualites[currentQuality].quality;
     currentLineInfo.value = "";
     currentLineIndex = -1;
-    late LivePlayUrl playUrl;
-    try {
-      playUrl = await loadSite.liveSite
-          .getPlayUrls(detail: detail.value!, quality: qualites[currentQuality]);
-    } catch (e) {
-      Log.d("拉取播放地址异常: $e");
-      SmartDialog.showToast("获取播放地址失败，请尝试切换线路");
-      return;
+    LivePlayUrl? playUrl;
+    for (var attempt = 0; attempt <= _playQualitesRetryDelays.length; attempt++) {
+      try {
+        playUrl = await loadSite.liveSite
+            .getPlayUrls(detail: detail.value!, quality: qualites[currentQuality]);
+      } catch (e) {
+        Log.d("拉取播放地址异常: $e");
+        if (token != _roomToken || isClosed) {
+          return;
+        }
+        if (!_isPlayUrlRetryable(e) ||
+            attempt >= _playQualitesRetryDelays.length) {
+          SmartDialog.showToast("获取播放地址失败，请尝试切换线路");
+          return;
+        }
+        final wait = _playQualitesRetryDelays[attempt];
+        Log.w(
+            "斗鱼取线路被拒，${wait.inSeconds} 秒后重试（${attempt + 1}/${_playQualitesRetryDelays.length}）");
+        await Future.delayed(wait);
+        if (token != _roomToken || isClosed) {
+          return;
+        }
+        continue;
+      }
+      if (token != _roomToken || isClosed) {
+        return;
+      }
+      break;
     }
-    // 线路是从旧房间拉的：丢掉，别把上一集的地址塞进新房间
-    if (token != _roomToken || isClosed) {
-      return;
-    }
-    if (playUrl.urls.isEmpty) {
+    if (playUrl == null || playUrl.urls.isEmpty) {
       SmartDialog.showToast("无法读取播放地址");
       return;
     }
