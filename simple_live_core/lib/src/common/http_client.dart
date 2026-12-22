@@ -1,4 +1,5 @@
 import 'package:dio/dio.dart';
+import 'package:dio/io.dart';
 import 'package:simple_live_core/src/common/core_error.dart';
 import 'package:simple_live_core/src/common/server_clock.dart';
 
@@ -35,6 +36,22 @@ class HttpClient {
       },
     ));
     dio.interceptors.add(CustomInterceptor());
+  }
+
+  /// 丢弃 Dio 现有的 keep-alive 连接池，下一次请求强制走一条全新的 TCP/TLS 连接。
+  ///
+  /// 斗鱼网页取流通道（`getH5PlayV1`）的 `-6 获得流信息出错` 与连接/出口
+  /// 强相关：云主机出口单一永远成功，手机上同一参数时好时坏。要换路必须
+  /// 把池里的旧连接关掉，否则 Dio 复用旧连接，重试等于原地打同一枪。
+  void resetConnections() {
+    final old = dio.httpClientAdapter;
+    // 换上一只全新的 adapter（自带空连接池），下一次请求必然是全新 TCP/TLS 连接。
+    dio.httpClientAdapter = IOHttpClientAdapter();
+    // 旧 adapter 关掉时保留在途请求，只清掉池里的空闲连接；close() 之后旧
+    // adapter 不能再发请求，所以它只负责善后。
+    try {
+      old.close(force: false);
+    } catch (_) {}
   }
 
   /// 统一的错误归一：HTTP 状态错误保留状态码，超时单独给文案，其余归为 [fallback]。

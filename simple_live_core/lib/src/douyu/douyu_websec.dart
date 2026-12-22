@@ -26,10 +26,11 @@ extension DouyuWebSecApi on DouyuSite {
   ///
   /// 服务端给的 `expire_at` 是 10 分钟，这里按 8 分钟复用，避免每次取流都
   /// 多花一个 RTT；did 变了（切换登录态）就强制重领。
-  Future<Map<String, dynamic>?> _webSecKey() async {
+  Future<Map<String, dynamic>?> _webSecKey({bool force = false}) async {
     final did = _deviceDid;
     final now = DateTime.now();
-    if (_webKey != null &&
+    if (!force &&
+        _webKey != null &&
         _webKeyDid == did &&
         now.difference(_webKeyAt) < const Duration(minutes: 8)) {
       return _webKey;
@@ -81,17 +82,30 @@ extension DouyuWebSecApi on DouyuSite {
   String _md5Hex(String input) =>
       crypto.md5.convert(utf8.encode(input)).toString();
 
-  /// 走 V1 通道只打一枪：成功返回 `data`（结构与 V0 相同），失败返回 null。
+  /// 走 V1 通道取流。
   ///
-  /// `-6 获得流信息出错` 是频率类拒绝：命中后原地等 600ms 补一次只会在同一个
-  /// 限流窗口里再撞一次，还把窗口续上。所以这里不重试，由上层按退避节奏
-  /// 重来（App/TV 的 getPlayQualites 会对这个错误做 30s/45s/60s 退避重试）。
+  /// `-6 获得流信息出错` 与「哪条连接/哪个出口在打」强相关：云主机单一
+  /// 出口永远成功，手机上同一会话同一 did 同一密钥却时好时坏（2 分钟里
+  /// 偶尔成功一次）。所以命中后不原地死磕旧连接，而是**扔掉连接池和旧
+  /// 密钥**（`enc_data` 里签了领密钥那一刻的 ip/ua/ts，换连接后必须重新
+  /// 领），再按**网页播放器原样参数**补一枪：官网播放器发的就是
+  /// `cdn=`（空）、`rate=-1`（服务端自选档位/线路）。两枪都失败才返回
+  /// null，由上层决定是否回退 V0 / 退避重试。
   Future<Map<String, dynamic>?> getWebPlayData({
     required String roomId,
     required int rate,
     String cdn = "",
-  }) {
-    return _postV1(roomId: roomId, rate: rate, cdn: cdn);
+  }) async {
+    final first = await _postV1(roomId: roomId, rate: rate, cdn: cdn);
+    if (first != null) {
+      return first;
+    }
+    if (!lastWebError.contains("获得流信息")) {
+      return null;
+    }
+    HttpClient.instance.resetConnections();
+    _webKey = null;
+    return _postV1(roomId: roomId, rate: -1, cdn: "");
   }
 
   Future<Map<String, dynamic>?> _postV1({
