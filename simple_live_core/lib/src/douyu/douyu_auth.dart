@@ -73,6 +73,19 @@ extension DouyuAuthApi on DouyuSite {
     "ssid",
     "token",
     "dysectoken",
+    ..._webJwtCookieKeys,
+  ];
+
+  /// 登录 WebView 顺手抓下来的两枚网页 JWT。签发 7 天就过期，只给网页自己
+  /// 的 XHR 用，App 的这些斗鱼接口一个都用不到；但只要 Cookie 里还带着过期
+  /// 的 `acf_jwt_token`，领密钥的 `websec/getEncryption` 会把整条请求拒掉：
+  /// `{"error":902,"msg":"登录信息已过期，请重新登录"}` —— 拿不到 data.key，
+  /// 网页通道 V1 连请求都发不出去，只能退到 V0，而一起看房间 V0 固定
+  /// `-6 获得流信息出错`，最终提示「无法读取播放清晰度」；退出登录不带
+  /// Cookie 反而正常，就是因为匿名请求没有这枚 JWT。所以一律不发送。
+  static const List<String> _webJwtCookieKeys = [
+    "acf_jwt_token",
+    "acf_dmjwt_token",
   ];
 
   /// 组装请求 Cookie：登录 cookie 原样保留；缺失 dy_did/acf_did/acf_devid 时补上
@@ -97,6 +110,11 @@ extension DouyuAuthApi on DouyuSite {
         continue;
       }
       ordered.putIfAbsent(key, () => value);
+    }
+    // 网页短期 JWT 一律不带：过期后会让 getEncryption 直接 902 拒签，
+    // 把整条网页取流通道（V1）拖死，见 [_webJwtCookieKeys]。
+    for (var key in _webJwtCookieKeys) {
+      ordered.remove(key);
     }
     if (!withAuth) {
       // 匿名对照组：整组登录凭证摘掉，否则对照两边都是登录态，实验无效。

@@ -34,6 +34,7 @@ extension DouyuWebSecApi on DouyuSite {
         now.difference(_webKeyAt) < const Duration(minutes: 8)) {
       return _webKey;
     }
+    lastWebError = "";
     try {
       final text = await HttpClient.instance.getText(
         "https://www.douyu.com/wgapi/livenc/liveweb/websec/getEncryption",
@@ -49,6 +50,11 @@ extension DouyuWebSecApi on DouyuSite {
         _webKeyDid = did;
         _webKeyAt = now;
         return _webKey;
+      }
+      // 被服务端明确拒绝时（如 `902 登录信息已过期，请重新登录`）把原文留下，
+      // 日志里才能看出是「密钥接口拒签」还是「网络抖动拿不到」。
+      if (decoded is Map && decoded["msg"] != null) {
+        lastWebError = decoded["msg"].toString();
       }
     } catch (_) {
       // 领不到密钥就当作 V1 不可用，由调用方回退 V0。
@@ -102,7 +108,9 @@ extension DouyuWebSecApi on DouyuSite {
   }) async {
     final key = await _webSecKey();
     if (key == null) {
-      lastWebError = "密钥获取失败";
+      if (lastWebError.isEmpty) {
+        lastWebError = "密钥获取失败";
+      }
       return null;
     }
     // tt 是签进 auth 里的时间戳，服务端会按自己的钟校验：设备时钟漂了就被

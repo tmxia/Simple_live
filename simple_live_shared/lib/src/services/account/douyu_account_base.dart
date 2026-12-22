@@ -79,6 +79,14 @@ abstract class DouyuAccountBase extends GetxService {
       cookie = "dy_auth=$auth";
     }
     if (cookie.isNotEmpty) {
+      // 旧版本把登录 WebView 的网页 JWT 也存进来了：它们在登录 7 天后过期，
+      // 留着会让 getEncryption 判 902（见 [volatileWebJwtKeys]），这里顺手清掉。
+      final cleaned = stripVolatileWebJwt(cookie);
+      if (cleaned != cookie) {
+        cookie = cleaned;
+        LocalStorageService.instance
+            .setValue(LocalStorageService.kDouyuCookie, cookie);
+      }
       final fromCookie = cookieValue(cookie, "dy_auth");
       if (fromCookie.isNotEmpty) {
         auth = fromCookie;
@@ -87,6 +95,34 @@ abstract class DouyuAccountBase extends GetxService {
     hasAuth.value = cookie.isNotEmpty || auth.isNotEmpty;
     applyToSite();
     super.onInit();
+  }
+
+  /// 只属于登录 WebView 的两枚网页 JWT：7 天过期，只服务网页自己的 XHR，
+  /// App 的斗鱼接口都不用它们；过期后只要还在 Cookie 里，领密钥的
+  /// `websec/getEncryption` 就会回 `902 登录信息已过期，请重新登录`，把网页
+  /// 取流通道 V1 拖死（一起看房间只能退到 V0，被 `-6` 拒绝，提示「无法读取
+  /// 播放清晰度」）。存和发都不该带它们。
+  static const List<String> volatileWebJwtKeys = [
+    "acf_jwt_token",
+    "acf_dmjwt_token",
+  ];
+
+  /// 从整条 Cookie 里剔除网页短期 JWT，其余字段与顺序保持不变
+  static String stripVolatileWebJwt(String cookieStr) {
+    final kept = <String>[];
+    for (var part in cookieStr.split(";")) {
+      final kv = part.trim();
+      final index = kv.indexOf("=");
+      if (index <= 0) {
+        continue;
+      }
+      final key = kv.substring(0, index).trim();
+      if (volatileWebJwtKeys.contains(key)) {
+        continue;
+      }
+      kept.add(kv);
+    }
+    return kept.join("; ");
   }
 
   /// 归一化登录 Cookie：支持整条 Cookie、`Cookie: a=1; b=2`、纯 `dy_auth` 值
@@ -111,7 +147,7 @@ abstract class DouyuAccountBase extends GetxService {
       }
       final key = kv.substring(0, index).trim();
       var val = kv.substring(index + 1).trim();
-      if (key.isEmpty || val.isEmpty) {
+      if (key.isEmpty || val.isEmpty || volatileWebJwtKeys.contains(key)) {
         continue;
       }
       if (val.length >= 2) {
