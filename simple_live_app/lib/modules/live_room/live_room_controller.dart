@@ -376,19 +376,28 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     }
   }
 
-  /// 斗鱼 `-6 获得流信息出错` 后的重试间隔。
+  /// 斗鱼 `-6 获得流信息出错` 后的重试间隔（双端同款）。
   ///
-  /// 真机日志（01:33~01:34 同一会话同一 did）：11 次 V1 里有 3 次成功
-  /// （34:06、34:40、34:48），中间夹着失败——这个拒绝是瞬时的，隔一会儿
-  /// 再打就能过，原地立刻补打只会白撞。进房命中后按下面这组间隔持续重试
-  /// 约 2 分钟，期间不弹错，重试用尽才提示失败；换房间/退出房间立即中止。
+  /// 真机日志（12-23 09:13 手机端）：同一会话里 V1 成功 3 次（:11、:46、
+  /// 09:14:02）、失败 4 次，失败与成功交错——`-6` 是服务端按时间片给的
+  /// 瞬时拒绝，并不是房间/账号/密钥属性；core 每次 `-6` 会作废连接池与
+  /// 密钥，下一次重试走新连接+新密钥。失败后等几秒再打可能过也可能还
+  /// 不过（09:14:02 成功后 5s 又失败、15s 后又失败），所以前几拍密一点
+  /// （3~8s）尽早撞上好时间片，后几拍拉长到 10~30s，全程约 3 分钟；
+  /// 期间不弹错，用完才提示失败；换房/退房立即中止。
   static const List<Duration> _playQualitesRetryDelays = [
+    Duration(seconds: 3),
+    Duration(seconds: 4),
+    Duration(seconds: 5),
+    Duration(seconds: 6),
+    Duration(seconds: 8),
     Duration(seconds: 10),
-    Duration(seconds: 10),
+    Duration(seconds: 12),
     Duration(seconds: 15),
     Duration(seconds: 15),
     Duration(seconds: 20),
     Duration(seconds: 20),
+    Duration(seconds: 25),
     Duration(seconds: 30),
   ];
 

@@ -82,30 +82,29 @@ extension DouyuWebSecApi on DouyuSite {
   String _md5Hex(String input) =>
       crypto.md5.convert(utf8.encode(input)).toString();
 
-  /// 走 V1 通道取流。
+  /// 走 V1 通道取一次流（单枪，不内部重试）。
   ///
-  /// `-6 获得流信息出错` 与「哪条连接/哪个出口在打」强相关：云主机单一
-  /// 出口永远成功，手机上同一会话同一 did 同一密钥却时好时坏（2 分钟里
-  /// 偶尔成功一次）。所以命中后不原地死磕旧连接，而是**扔掉连接池和旧
-  /// 密钥**（`enc_data` 里签了领密钥那一刻的 ip/ua/ts，换连接后必须重新
-  /// 领），再按**网页播放器原样参数**补一枪：官网播放器发的就是
-  /// `cdn=`（空）、`rate=-1`（服务端自选档位/线路）。两枪都失败才返回
-  /// null，由上层决定是否回退 V0 / 退避重试。
+  /// 真机日志（同一会话同一 did 同一密钥）里 `-6 获得流信息出错` 时好时坏，
+  /// 且**同一秒内连补两枪（换新连接+重领密钥+网页原样参数）会一起失败**
+  /// （09:13:53、09:14:07、09:14:17、09:14:25 四次全双败），说明 `-6` 不是
+  /// 「当前这条连接坏了」，而是服务端按时间片/桶给的瞬时拒绝——原地补打
+  /// 只是白撞。所以这里只打一枪：命中 `-6` 后把**连接池和旧密钥作废**，
+  /// 让上层按退避节奏隔几秒再来的下一次重试从新连接、新密钥开始。
   Future<Map<String, dynamic>?> getWebPlayData({
     required String roomId,
     required int rate,
     String cdn = "",
   }) async {
-    final first = await _postV1(roomId: roomId, rate: rate, cdn: cdn);
-    if (first != null) {
-      return first;
+    final payload = await _postV1(roomId: roomId, rate: rate, cdn: cdn);
+    if (payload != null) {
+      return payload;
     }
-    if (!lastWebError.contains("获得流信息")) {
-      return null;
+    if (lastWebError.contains("获得流信息")) {
+      // enc_data 里签了领密钥那一刻的 ip/ua/ts；换连接/过一会儿再打就重领。
+      HttpClient.instance.resetConnections();
+      _webKey = null;
     }
-    HttpClient.instance.resetConnections();
-    _webKey = null;
-    return _postV1(roomId: roomId, rate: -1, cdn: "");
+    return null;
   }
 
   Future<Map<String, dynamic>?> _postV1({
