@@ -1,5 +1,6 @@
 import 'package:simple_live_core/simple_live_core.dart';
 import 'dart:async';
+import 'package:dio/dio.dart';
 import 'dart:convert';
 import 'dart:math';
 
@@ -14,6 +15,7 @@ part 'douyu/douyu_auth.dart';
 part 'douyu/douyu_probe.dart';
 part 'douyu/douyu_quality.dart';
 part 'douyu/douyu_websec.dart';
+part 'douyu/douyu_renew.dart';
 part 'douyu/douyu_play.dart';
 part 'douyu/douyu_room.dart';
 
@@ -53,6 +55,14 @@ class DouyuSite implements LiveSite, LatentQualitySite {
   /// 斗鱼登录票据 `dy_auth`（HttpOnly，只能从 WebView 的 Cookie 存储
   /// 或手动粘贴获得）。空字符串表示匿名。
   String dyAuth = "";
+
+  /// 取流请求统一使用的桌面 UA（网页播放器同款）
+  static const String kUserAgent =
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+
+  /// 登录票据被静默续期后，把新的整条 Cookie 交回给账号层持久化。
+  /// 不接也能用（本次进程内已经生效），只是下次启动还得再续一次。
+  void Function(String cookie)? onCookieRefreshed;
 
   /// 取流首选 CDN（实测最稳，且原画授权只在 hw-h5 上稳定生效）
   static const String kPreferredCdn = "hw-h5";
@@ -207,8 +217,22 @@ class DouyuSite implements LiveSite, LatentQualitySite {
     }
     var urls = await _fetchUrls(detail.roomId, data, fallback: detail.data);
 
-    // 带了 dy_auth 却一条线路都取不到：先怀疑票据失效，临时摘掉票据再试一次，
-    // 至少让用户还能看，而不是直接黑屏。
+    // 带了 dy_auth 却一条线路都取不到：先怀疑票据过期，用长期凭据（LTP0 +
+    // dy_did）静默换一张新票再取。这一步能把「登录态失效 → 掉清晰度/重新登录」
+    // 变成用户无感；电视端没有扫码登录，只能靠它把登录态救回来。
+    if (urls.isEmpty &&
+        (DouyuCookies.value(cookie, "dy_auth").isNotEmpty ||
+            _normalizeAuthValue(dyAuth).isNotEmpty)) {
+      final renewed = await DouyuRenewal.renew(cookie);
+      if (renewed != null) {
+        cookie = renewed;
+        dyAuth = DouyuCookies.value(renewed, "dy_auth");
+        onCookieRefreshed?.call(renewed);
+        urls = await _fetchUrls(detail.roomId, data, fallback: detail.data);
+      }
+    }
+
+    // 续期也没救回来：临时摘掉票据再试一次，至少让用户还能看，而不是黑屏。
     if (urls.isEmpty && _normalizeAuthValue(dyAuth).isNotEmpty) {
       final saved = dyAuth;
       dyAuth = "";

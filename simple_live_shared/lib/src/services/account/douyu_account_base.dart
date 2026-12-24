@@ -199,7 +199,31 @@ abstract class DouyuAccountBase extends GetxService {
     if (site is DouyuSite) {
       site.cookie = cookie;
       site.dyAuth = auth;
+      site.onCookieRefreshed = _onCookieRefreshed;
     }
+  }
+
+  /// core 用长期凭据（LTP0 + dy_did）静默换到新票后的回写。
+  ///
+  /// 只落盘、不再注入：此刻站点实例已经用上新 Cookie 并在取流，重复注入没有
+  /// 意义；网页短期 JWT 照旧剔除，避免下次启动又被 getEncryption 判 902。
+  void _onCookieRefreshed(String refreshed) {
+    final cleaned = stripVolatileWebJwt(refreshed);
+    if (cleaned.isEmpty) {
+      return;
+    }
+    cookie = cleaned;
+    final fromCookie = cookieValue(cleaned, "dy_auth");
+    if (fromCookie.isNotEmpty) {
+      auth = fromCookie;
+    }
+    LocalStorageService.instance
+        .setValue(LocalStorageService.kDouyuCookie, cookie);
+    LocalStorageService.instance
+        .setValue(LocalStorageService.kDouyuAuth, auth);
+    hasAuth.value = true;
+    // 续期成功说明账号本身没被踢，之前那次「取不到流」只是票过期。
+    authInvalid.value = false;
   }
 
   /// 保存登录信息（内部会先解析、再持久化、再注入）

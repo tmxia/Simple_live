@@ -11,6 +11,52 @@ String _generateHexDid(int length) {
   ).join();
 }
 
+/// 整条 Cookie 字符串的读写：续期、合并、取值都走这里，避免各处自己切分号。
+///
+/// 斗鱼的登录态是**一组** Cookie（`acf_uid` + `acf_auth` + `acf_stamp` +
+/// `dy_auth`…），任何「只挑一个键」的写法都会把登录态挑坏。
+class DouyuCookies {
+  /// 取一个键的值（保留值里的 `=`，票据本身是 base64 风格）
+  static String value(String cookie, String key) {
+    for (var part in cookie.split(';')) {
+      final kv = part.trim();
+      final index = kv.indexOf('=');
+      if (index > 0 && kv.substring(0, index).trim() == key) {
+        return kv.substring(index + 1).trim();
+      }
+    }
+    return "";
+  }
+
+  /// 以 [base] 为底，用 [overrides] 覆盖同名键（新增的键追加在最后）。
+  ///
+  /// 网页短期 JWT（`acf_jwt_token`/`acf_dmjwt_token`）一律不落回来：它们
+  /// 7 天过期，留着会让领密钥的 `getEncryption` 回 902。
+  static String merge(String base, Map<String, String> overrides) {
+    final ordered = <String, String>{};
+    void put(String key, String value) {
+      if (key.isEmpty || value.isEmpty) {
+        return;
+      }
+      if (DouyuAuthApi.volatileKeys.contains(key)) {
+        return;
+      }
+      ordered[key] = value;
+    }
+
+    for (var part in base.split(';')) {
+      final kv = part.trim();
+      final index = kv.indexOf('=');
+      if (index <= 0) {
+        continue;
+      }
+      put(kv.substring(0, index).trim(), kv.substring(index + 1).trim());
+    }
+    overrides.forEach(put);
+    return ordered.entries.map((e) => "${e.key}=${e.value}").join("; ");
+  }
+}
+
 /// Cookie 组装与请求头：斗鱼所有取流接口都靠这里决定「带不带登录态」
 extension DouyuAuthApi on DouyuSite {
   /// 从 cookie 字符串中解析指定键的值
@@ -83,7 +129,10 @@ extension DouyuAuthApi on DouyuSite {
   /// 网页通道 V1 连请求都发不出去，只能退到 V0，而一起看房间 V0 固定
   /// `-6 获得流信息出错`，最终提示「无法读取播放清晰度」；退出登录不带
   /// Cookie 反而正常，就是因为匿名请求没有这枚 JWT。所以一律不发送。
-  static const List<String> _webJwtCookieKeys = [
+  static const List<String> _webJwtCookieKeys = volatileKeys;
+
+  /// 网页短期 JWT（对外可读，Cookie 合并时要排除）
+  static const List<String> volatileKeys = [
     "acf_jwt_token",
     "acf_dmjwt_token",
   ];
@@ -158,8 +207,7 @@ extension DouyuAuthApi on DouyuSite {
 
   Map<String, String> _requestHeadersFor({required bool withAuth}) => {
     'referer': 'https://www.douyu.com/',
-    'user-agent':
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+    'user-agent': DouyuSite.kUserAgent,
     if (_cookieHeaderFor(withAuth: withAuth).isNotEmpty)
       'Cookie': _cookieHeaderFor(withAuth: withAuth),
   };
