@@ -101,7 +101,12 @@ extension DouyuPlayApi on DouyuSite {
       final payload = decoded is Map ? decoded["data"] : null;
       final script = payload is Map ? payload["room$roomId"] : null;
       if (script is String && script.isNotEmpty) {
-        final signed = DouyuSign.getSign(script, roomId, _deviceDid);
+        final signed = DouyuSign.getSign(
+          script,
+          roomId,
+          _deviceDid,
+          ServerClock.now("www.douyu.com"),
+        );
         if (signed.isNotEmpty) {
           _argsRoom = roomId;
           _argsValue = signed;

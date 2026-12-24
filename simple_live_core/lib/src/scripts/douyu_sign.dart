@@ -7,7 +7,12 @@ class DouyuSign {
 
   /// [did] 为设备号：登录态应传 cookie 中的 acf_did，匿名态传本设备持久化的
   /// 随机 did，使签名身份与请求 Cookie 一致；不传时退回历史共享常量。
-  static String getSign(String html, String rid, [String? did]) {
+  ///
+  /// [now] 是签进 `tt` 里的时间。斗鱼按自己的钟校验 `tt`（实测偏 900 秒回
+  /// `-9 时间戳错误`），所以调用方要传 `ServerClock.now("www.douyu.com")`；
+  /// 电视盒子这类长期断电的设备，系统时间差几小时很常见，用设备时间签的
+  /// 游客签名会被整条拒掉。不传时退回设备时间（测试用）。
+  static String getSign(String html, String rid, [String? did, DateTime? now]) {
     JsRuntime flutterJs = JsRuntime(
       memoryLimit: 4 * 1024 * 1024,
       maxStackSize: 64 * 1024,
@@ -18,7 +23,7 @@ class DouyuSign {
     var signDid = (did == null || did.trim().isEmpty)
         ? "10000000000000000000000000001501"
         : did.trim();
-    var time = (DateTime.now().millisecondsSinceEpoch / 1000).round();
+    var time = ((now ?? DateTime.now()).millisecondsSinceEpoch / 1000).round();
     flutterJs.eval(html);
     var data = flutterJs.eval("ub98484234('$rid','$signDid','$time')");
     flutterJs.dispose();
