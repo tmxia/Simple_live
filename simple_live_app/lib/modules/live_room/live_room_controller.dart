@@ -203,6 +203,18 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     liveDanmaku.stop();
 
     loadData();
+    _resumeDanmaku();
+  }
+
+  /// 恢复弹幕滚动/绘制帧。
+  ///
+  /// canvas_danmaku 只在 `paused` 时暂停、不会自己 resume，所以「切后台回来」
+  /// 和「刷新/切房间」都必须由这里显式恢复；弹幕开关关着时不动它，否则会
+  /// 把用户关掉的弹幕重新显示出来。
+  void _resumeDanmaku() {
+    if (showDanmakuState.value) {
+      danmakuController?.resume();
+    }
   }
 
   /// 聊天栏始终滚动到底部
@@ -2396,6 +2408,7 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
 
     
     loadData();
+    _resumeDanmaku();
   }
 
   void copyErrorDetail() {
@@ -2421,6 +2434,9 @@ ${error?.stackTrace}''');
     
     if (state == AppLifecycleState.resumed) {
       Log.d("返回前台");
+      // 弹幕组件只在自己收到 paused 时停帧，回前台不会自己恢复（canvas_danmaku
+      // 的 didChangeAppLifecycleState 只处理 paused），不显式 resume 就一直停着
+      _resumeDanmaku();
       isBackground = false;
     }
   }

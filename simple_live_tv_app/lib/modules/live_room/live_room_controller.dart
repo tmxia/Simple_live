@@ -116,12 +116,23 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     super.onInit();
   }
 
+  /// 恢复弹幕滚动/绘制帧（canvas_danmaku 只暂停不自动恢复）。
+  /// 弹幕开关关着时不碰，避免把用户关掉的弹幕又显示出来。
+  void _resumeDanmaku() {
+    if (showDanmakuState.value) {
+      danmakuController?.resume();
+    }
+  }
+
   void refreshRoom() {
     
 
     liveDanmaku.stop();
 
-    loadData().then((_) => _restoreFocus());
+    loadData().then((_) {
+      _resumeDanmaku();
+      _restoreFocus();
+    });
   }
 
   /// 初始化弹幕接收事件
@@ -1354,6 +1365,7 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     await player.stop().timeout(const Duration(seconds: 5), onTimeout: () {});
 
     await loadData().timeout(const Duration(seconds: 12), onTimeout: () {});
+    _resumeDanmaku();
     // 关键：加载遮罩一出现就把键盘焦点抢走了，遮罩关闭后焦点落在根节点，
     // 遥控器的上/下再按就没人接收 —— 表现就是"频道只能切一次"。
     _restoreFocus();
@@ -1460,6 +1472,8 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     
     if (state == AppLifecycleState.resumed) {
       Log.d("返回前台");
+      // 弹幕组件只在 paused 时停帧、不会自己恢复，回前台必须显式 resume
+      _resumeDanmaku();
       isBackground = false;
     }
   }
