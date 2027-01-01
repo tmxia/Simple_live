@@ -68,6 +68,9 @@ class AppSettingsController extends GetxController {
     autoFullScreen.value = LocalStorageService.instance
         .getValue(LocalStorageService.kAutoFullScreen, false);
 
+    douyuFlvProxyEnable.value = LocalStorageService.instance
+        .getValue(LocalStorageService.kDouyuFlvProxyEnable, false);
+
     
     // RxSet 的 value 是 protected，改走公开的集合操作，Obs 更新行为不变
     final loadedShield = LocalStorageService.instance.shieldBox.values.toSet();
@@ -214,6 +217,14 @@ class AppSettingsController extends GetxController {
     playerCompatMode.value = e;
     LocalStorageService.instance
         .setValue(LocalStorageService.kPlayerCompatMode, e);
+  }
+
+  /// 斗鱼 HTTP-FLV 临近过期无缝续期（实验性，默认关闭）。
+  var douyuFlvProxyEnable = false.obs;
+  void setDouyuFlvProxyEnable(bool e) {
+    douyuFlvProxyEnable.value = e;
+    LocalStorageService.instance
+        .setValue(LocalStorageService.kDouyuFlvProxyEnable, e);
   }
 
   var playerBufferSize = 32.obs;

@@ -126,6 +126,17 @@ class PlaySettingsPage extends GetView<AppSettingsController> {
                     },
                   ),
                 ),
+                AppStyle.divider,
+                Obx(
+                  () => SettingsSwitch(
+                    title: "斗鱼FLV无缝续期（实验性）",
+                    subtitle: "斗鱼HTTP-FLV地址临近过期时，经本地代理在关键帧边界静默续接；默认关闭，需真机验证",
+                    value: controller.douyuFlvProxyEnable.value,
+                    onChanged: (e) {
+                      controller.setDouyuFlvProxyEnable(e);
+                    },
+                  ),
+                ),
               ],
             ),
           ),

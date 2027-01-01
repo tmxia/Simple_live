@@ -402,6 +402,8 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     final token = _roomToken;
     final loadSite = site;
     playUrls.clear();
+    // 换房：立即释放上一房间的本地代理与端口。
+    unawaited(_closeDouyuProxy());
     currentQualityInfo.value = qualites[currentQuality].quality;
     currentLineInfo.value = "";
     currentLineIndex = -1;
@@ -459,6 +461,8 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
   /// [auto] 为 true 表示程序自己换的线路（断流、卡死恢复），不是用户点的：
   /// 不清失败记录，也不清零卡死恢复计数，否则会一直「卡住 → 换线 → 计数归零」转圈。
   void changePlayLine(int index, {bool auto = false}) {
+    // 切线路：关闭旧代理；新线路是否重新接管由 setPlayer 按资格判定。
+    unawaited(_closeDouyuProxy());
     currentLineIndex = index;
     PlayerMemory.instance.setLastLine(site.id, index);
     if (!auto && index >= 0 && index < playUrls.length) {
@@ -648,8 +652,28 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     var url = playUrls[currentLineIndex];
     url = await _maybeRelay(url);
 
+    // 斗鱼 HTTP-FLV 临近过期无缝代理（默认关闭）。每次开流先释放旧代理；
+    // 不满足资格（HLS/虎牙/B站/回放/冷却）时保持原直连路径。
+    await _closeDouyuProxy();
+    String? proxyUri;
+    if (!isVod.value && _douyuProxyEligible(url)) {
+      proxyUri = await _douyuProxy.start(
+        url: url,
+        headers: playHeaders,
+        expireSeconds: FlvUpstreamTarget.parseExpireSeconds(url),
+        fallbackUrls:
+            playUrls.where((u) => u != url).toList(growable: false),
+      );
+      if (proxyUri == null) {
+        _enterDouyuProxyCooldown();
+      }
+    }
+    final openUrl = proxyUri ?? url;
+    final openHeaders =
+        proxyUri != null ? const <String, String>{} : playHeaders;
+
     // 回放的 HLS 与直播分开选解码器（回放走零拷贝，见 applyStreamTuning）
-    await prepareStream([url], vod: isVod.value);
+    await prepareStream([openUrl], vod: isVod.value);
     _pictureGuard.opened();
 
     // open 失败不能让后面的监测全部落空：setPlayer 是 fire-and-forget 的，
@@ -657,8 +681,8 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     try {
       await player.open(
         Media(
-          url,
-          httpHeaders: playHeaders,
+          openUrl,
+          httpHeaders: openHeaders,
         ),
       );
     } catch (e, s) {
@@ -667,9 +691,12 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     if (!isVod.value) {
       _armStartupGuard();
       _armStallFromCurrentState();
+      if (_douyuProxy.isActive) {
+        _scheduleDouyuProxyRefresh();
+      }
     }
 
-    Log.d("播放链接\r\n：$url");
+    Log.d("播放链接\r\n：$openUrl");
   }
 
   /// 虎牙 H.265 档退档。
@@ -902,6 +929,17 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
   /// 本轮取流中已被证实失效的线路标识，避免在坏线路上来回打转
   final Set<String> _failedLines = <String>{};
 
+  /// 斗鱼 HTTP-FLV 临近过期无缝代理（默认关闭，见设置项）。
+  /// TV 端没有通用的主动续期定时器，这里仅在代理激活时安排到期交接；
+  /// 代理内部 EOF 退避仍由 core 代理负责，不另起冲突循环。
+  late final DouyuFlvProxySession _douyuProxy = DouyuFlvProxySession(
+    resolveNextTarget: () => _resolveDouyuRenewal(),
+    onTargetSwitched: (target) => _onDouyuTargetSwitched(target),
+  );
+  DateTime? _douyuProxyCooldownUntil;
+  Timer? _douyuRefreshTimer;
+  bool _douyuDisposed = false;
+
   /// 这一批播放地址的取流时间（算 expire 用）
   DateTime? _urlFetchedAt;
 
@@ -974,6 +1012,182 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     } finally {
       _refreshingPlayUrl = false;
     }
+  }
+
+  bool _douyuProxyEligible(String url) {
+    if (isVod.value || !DouyuFlvProxySession.enabled) {
+      return false;
+    }
+    if (DateTime.now().isBefore(_douyuProxyCooldownUntil ?? DateTime(0))) {
+      return false;
+    }
+    return DouyuFlvPolicy.isEligible(
+      siteId: site.id,
+      url: url,
+      isVod: isVod.value,
+      enabled: true,
+    );
+  }
+
+  void _enterDouyuProxyCooldown() {
+    _douyuProxyCooldownUntil =
+        DateTime.now().add(const Duration(seconds: 30));
+    Log.d("斗鱼 FLV 代理不可用，30s 内降级直连");
+  }
+
+  Future<void> _closeDouyuProxy() async {
+    _douyuRefreshTimer?.cancel();
+    _douyuRefreshTimer = null;
+    await _douyuProxy.close();
+  }
+
+  /// 取最新斗鱼线路，复用初始取流的 -6 3~30s 退避与 token/关闭守卫。
+  Future<LivePlayUrl?> _fetchFreshPlayUrl() async {
+    final token = _roomToken;
+    LivePlayUrl? playUrl;
+    for (var attempt = 0;
+        attempt <= _playQualitesRetryDelays.length;
+        attempt++) {
+      try {
+        playUrl = await site.liveSite.getPlayUrls(
+          detail: detail.value!,
+          quality: qualites[currentQuality],
+        );
+      } catch (e) {
+        Log.d("斗鱼代理续期取流异常: $e");
+        if (token != _roomToken || isClosed) {
+          return null;
+        }
+        if (!_isPlayUrlRetryable(e) ||
+            attempt >= _playQualitesRetryDelays.length) {
+          return null;
+        }
+        final wait = _playQualitesRetryDelays[attempt];
+        Log.w(
+            "斗鱼代理续期被拒，${wait.inSeconds} 秒后重试（${attempt + 1}/${_playQualitesRetryDelays.length}）");
+        await Future.delayed(wait);
+        if (token != _roomToken || isClosed) {
+          return null;
+        }
+        continue;
+      }
+      if (token != _roomToken || isClosed) {
+        return null;
+      }
+      break;
+    }
+    if (playUrl == null || playUrl.urls.isEmpty) {
+      return null;
+    }
+    return playUrl;
+  }
+
+  void _applyFreshPlayUrl(LivePlayUrl playUrl, {required int keepLine}) {
+    playUrls.value = playUrl.urls;
+    playHeaders = playUrl.headers;
+    _urlFetchedAt = DateTime.now();
+    _failedLines.clear();
+    currentLineIndex =
+        keepLine >= 0 && keepLine < playUrl.urls.length ? keepLine : 0;
+    currentLineInfo.value = "线路${currentLineIndex + 1}";
+    mediaErrorRetryCount = 0;
+    _endRecoveries = 0;
+  }
+
+  Future<FlvUpstreamTarget?> _resolveDouyuRenewal() async {
+    if (_douyuDisposed ||
+        isVod.value ||
+        detail.value == null ||
+        qualites.isEmpty ||
+        currentQuality < 0) {
+      return null;
+    }
+    final fresh = await _fetchFreshPlayUrl();
+    if (fresh == null) {
+      return null;
+    }
+    _applyFreshPlayUrl(fresh, keepLine: currentLineIndex);
+    final url = playUrls[currentLineIndex];
+    return FlvUpstreamTarget(
+      url: url,
+      headers: playHeaders ?? const {},
+      expireSeconds: FlvUpstreamTarget.parseExpireSeconds(url),
+      fallbackUrls:
+          playUrls.where((u) => u != url).toList(growable: false),
+    );
+  }
+
+  void _onDouyuTargetSwitched(FlvUpstreamTarget target) {
+    if (_douyuDisposed) {
+      return;
+    }
+    _urlFetchedAt = DateTime.now();
+    currentLineInfo.value = "线路${currentLineIndex + 1}";
+    Log.d("斗鱼 FLV 代理已在关键帧边界切换到新地址");
+  }
+
+  /// 三态：true 已交接并重新排期；null 取流失败（保留代理，不原地补枪）；
+  /// false 代理失效，调用方降级直连重开。
+  Future<bool?> _renewDouyuProxy() async {
+    if (_refreshingPlayUrl ||
+        _douyuDisposed ||
+        isVod.value ||
+        !_douyuProxy.isActive) {
+      return false;
+    }
+    _refreshingPlayUrl = true;
+    try {
+      final target = await _resolveDouyuRenewal();
+      if (target == null) {
+        return null;
+      }
+      final ok = await _douyuProxy.renew(target);
+      if (!ok) {
+        _enterDouyuProxyCooldown();
+        return false;
+      }
+      _scheduleDouyuProxyRefresh();
+      return true;
+    } catch (e) {
+      Log.d("斗鱼 FLV 代理续期异常: $e");
+      _enterDouyuProxyCooldown();
+      return false;
+    } finally {
+      _refreshingPlayUrl = false;
+    }
+  }
+
+  /// 仅在代理激活时，按地址寿命一半（夹 30~300s）安排临近过期交接。
+  void _scheduleDouyuProxyRefresh() {
+    _douyuRefreshTimer?.cancel();
+    if (_douyuDisposed || isVod.value || !_douyuProxy.isActive) {
+      return;
+    }
+    if (currentLineIndex < 0 || currentLineIndex >= playUrls.length) {
+      return;
+    }
+    final url = playUrls[currentLineIndex];
+    final expire = FlvUpstreamTarget.parseExpireSeconds(url);
+    if (expire <= 0) {
+      return;
+    }
+    final lead = DouyuFlvPolicy.lead(Duration(seconds: expire));
+    final fetched = _urlFetchedAt ?? DateTime.now();
+    final expiresAt = fetched.add(Duration(seconds: expire));
+    var delay = expiresAt.subtract(lead).difference(DateTime.now());
+    if (delay <= Duration.zero) {
+      delay = const Duration(seconds: 1);
+    }
+    Log.d("安排 ${delay.inSeconds} 秒后斗鱼代理续期，线路${currentLineIndex + 1}");
+    _douyuRefreshTimer = Timer(delay, () async {
+      if (_douyuDisposed || isVod.value || !_douyuProxy.isActive) {
+        return;
+      }
+      final handled = await _renewDouyuProxy();
+      if (handled == false) {
+        await _refreshPlayUrlAndResume();
+      }
+    });
   }
 
   /// 房间状态探测：true=在播，false=已下播，null=查不到
@@ -1484,9 +1698,11 @@ class LiveRoomController extends PlayerController with WidgetsBindingObserver {
     liveDanmaku.stop();
 
     _stallDisposed = true;
+    _douyuDisposed = true;
     _bufferingSubscription?.cancel();
     _pictureLogSubscription?.cancel();
     _resetStallState();
+    unawaited(_closeDouyuProxy());
     danmakuController = null;
     super.onClose();
   }

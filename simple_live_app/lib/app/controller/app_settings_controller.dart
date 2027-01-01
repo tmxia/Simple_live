@@ -80,6 +80,9 @@ class AppSettingsController extends GetxController {
     playerForceHttps.value = LocalStorageService.instance
         .getValue(LocalStorageService.kPlayerForceHttps, false);
 
+    douyuFlvProxyEnable.value = LocalStorageService.instance
+        .getValue(LocalStorageService.kDouyuFlvProxyEnable, false);
+
     autoFullScreen.value = LocalStorageService.instance
         .getValue(LocalStorageService.kAutoFullScreen, false);
 
@@ -574,5 +577,13 @@ class AppSettingsController extends GetxController {
     playerForceHttps.value = e;
     LocalStorageService.instance
         .setValue(LocalStorageService.kPlayerForceHttps, e);
+  }
+
+  /// 斗鱼 HTTP-FLV 临近过期无缝续期（实验性，默认关闭）。
+  var douyuFlvProxyEnable = false.obs;
+  void setDouyuFlvProxyEnable(bool e) {
+    douyuFlvProxyEnable.value = e;
+    LocalStorageService.instance
+        .setValue(LocalStorageService.kDouyuFlvProxyEnable, e);
   }
 }

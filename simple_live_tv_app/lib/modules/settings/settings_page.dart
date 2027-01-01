@@ -174,6 +174,25 @@ class SettingsPage extends GetView<SettingsController> {
         AppStyle.vGap24,
         Obx(
           () => SettingsItemWidget(
+            foucsNode: controller.douyuFlvProxyFocusNode,
+            autofocus: controller.douyuFlvProxyFocusNode.isFoucsed.value,
+            title: "斗鱼FLV无缝续期(实验)",
+            items: const {
+              0: "关",
+              1: "开",
+            },
+            value: AppSettingsController.instance.douyuFlvProxyEnable.value
+                ? 1
+                : 0,
+            onChanged: (e) {
+              AppSettingsController.instance
+                  .setDouyuFlvProxyEnable(e == 1 ? true : false);
+            },
+          ),
+        ),
+        AppStyle.vGap24,
+        Obx(
+          () => SettingsItemWidget(
             foucsNode: controller.scaleFoucsNode,
             autofocus: controller.scaleFoucsNode.isFoucsed.value,
             title: "画面比例",
