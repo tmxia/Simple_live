@@ -31,3 +31,8 @@ export 'src/model/live_play_url.dart';
 export 'src/model/live_replay_model.dart';
 
 export 'src/interface/replay_site.dart';
+
+// 本地 FLV 无缝拼接代理（纯 Dart，供续期场景在关键帧边界静默切换）
+export 'src/playback/flv_parser.dart';
+export 'src/playback/flv_stream_stitcher.dart';
+export 'src/playback/local_flv_proxy.dart';
