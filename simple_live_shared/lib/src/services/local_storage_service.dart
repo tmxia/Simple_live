@@ -107,6 +107,9 @@ class LocalStorageService extends GetxService {
   /// 播放器强制使用HTTPS
   static const String kPlayerForceHttps = "PlayerForceHttps";
 
+  /// 斗鱼 HTTP-FLV 临近过期时启用本地无缝拼接代理（默认关闭，真机验证后再开）
+  static const String kDouyuFlvProxyEnable = "DouyuFlvProxyEnable";
+
   /// 自动全屏
   static const String kAutoFullScreen = "AutoFullScreen";
 

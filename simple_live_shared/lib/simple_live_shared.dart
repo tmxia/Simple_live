@@ -20,6 +20,7 @@ export 'src/services/playback_break_policy.dart';
 export 'src/services/stream_tuning.dart';
 export 'src/services/video_stats_reader.dart';
 export 'src/services/bili_hls_relay.dart';
+export 'src/services/douyu_flv_proxy_session.dart';
 export 'src/services/stream_line_label.dart';
 export 'src/services/picture_guard.dart';
 export 'src/services/live_line_picker.dart';

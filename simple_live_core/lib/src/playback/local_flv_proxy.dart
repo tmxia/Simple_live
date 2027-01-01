@@ -61,6 +61,7 @@ class LocalFlvProxy {
     Duration handoverTimeout = const Duration(seconds: 15),
     Duration retryDelay = const Duration(seconds: 5),
     int maxHandoverRetries = 3,
+    bool scheduleRefresh = true,
   }) : _now = clock ?? DateTime.now,
        _activeTarget = initialTarget,
        _activeTargetIssuedAt =
@@ -71,7 +72,8 @@ class LocalFlvProxy {
        _connectTimeout = connectTimeout,
        _handoverTimeout = handoverTimeout,
        _retryDelay = retryDelay,
-       _maxHandoverRetries = maxHandoverRetries;
+       _maxHandoverRetries = maxHandoverRetries,
+       _scheduleRefresh = scheduleRefresh;
 
   static const int _maxRedirects = 5;
   static const Duration _awaitingPrimaryCloseTimeout = Duration(seconds: 5);
@@ -84,6 +86,10 @@ class LocalFlvProxy {
   final Duration _handoverTimeout;
   final Duration _retryDelay;
   final int _maxHandoverRetries;
+
+  /// 是否由代理内部按过期时间主动排程续期。
+  /// 外部（播放器控制器）已用自己的续期计时器驱动时置 false，避免两套定时循环。
+  final bool _scheduleRefresh;
 
   FlvUpstreamTarget _activeTarget;
   DateTime _activeTargetIssuedAt;
@@ -462,6 +468,25 @@ class LocalFlvProxy {
   Duration? refreshDelayFor(int expireSeconds, {DateTime? issuedAt}) =>
       _refreshDelayFor(expireSeconds, issuedAt: issuedAt);
 
+  /// 外部控制器在地址临近过期时推送已取好的新目标，由代理在 FLV 关键帧边界
+  /// 静默交接，播放器连接不中断。
+  ///
+  /// 没有活跃播放会话时（播放器尚未连上或已断开），只更新当前目标，下一次
+  /// GET 直接使用它。返回 false 表示代理已关闭，调用方应降级为现有直连重开。
+  Future<bool> renew(FlvUpstreamTarget target) async {
+    if (_closed) {
+      return false;
+    }
+    final issuedAt = target.issuedAt ?? _now();
+    final session = _activeSession;
+    if (session == null) {
+      _activeTarget = target;
+      _activeTargetIssuedAt = issuedAt;
+      return true;
+    }
+    return session.startHandoverWith(target);
+  }
+
   Duration? _refreshDelayFor(int expireSeconds, {DateTime? issuedAt}) {
     final override = _refreshIntervalOverride;
     if (override != null) {
@@ -818,6 +843,10 @@ class _ProxySession {
     if (_closed) {
       return;
     }
+    // 外部控制器用自己的续期计时器驱动时，代理不另起主动续期定时器。
+    if (!_proxy._scheduleRefresh) {
+      return;
+    }
     final delay = _proxy._refreshDelayFor(expireSeconds, issuedAt: issuedAt);
     if (delay == null) {
       return;
@@ -875,22 +904,34 @@ class _ProxySession {
     });
   }
 
-  Future<void> _startHandover() async {
+  /// 外部已取到新地址时，直接用它发起关键帧边界交接，不再调用 resolver。
+  /// 返回是否成功进入交接（无活跃会话/正在交接/已关闭时为 false）。
+  Future<bool> startHandoverWith(FlvUpstreamTarget target) async {
+    if (_closed || _handingOver || _primary == null) {
+      return false;
+    }
+    await _startHandover(preset: target);
+    return true;
+  }
+
+  Future<void> _startHandover({FlvUpstreamTarget? preset}) async {
     if (_closed || _handingOver) {
       return;
     }
     _handingOver = true;
 
-    FlvUpstreamTarget? nextTarget;
-    try {
-      nextTarget = await _proxy._resolveNextTarget();
-    } catch (_) {
-      if (_closed) {
+    FlvUpstreamTarget? nextTarget = preset;
+    if (nextTarget == null) {
+      try {
+        nextTarget = await _proxy._resolveNextTarget();
+      } catch (_) {
+        if (_closed) {
+          return;
+        }
+        _handingOver = false;
+        _scheduleRetry();
         return;
       }
-      _handingOver = false;
-      _scheduleRetry();
-      return;
     }
 
     if (_closed) {

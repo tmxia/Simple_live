@@ -36,3 +36,4 @@ export 'src/interface/replay_site.dart';
 export 'src/playback/flv_parser.dart';
 export 'src/playback/flv_stream_stitcher.dart';
 export 'src/playback/local_flv_proxy.dart';
+export 'src/playback/douyu_flv_policy.dart';
